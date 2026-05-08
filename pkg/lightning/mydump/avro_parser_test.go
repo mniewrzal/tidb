@@ -16,6 +16,7 @@ package mydump
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/linkedin/goavro/v2"
 	"github.com/pingcap/tidb/pkg/objstore"
+	"github.com/pingcap/tidb/pkg/types"
 	"github.com/stretchr/testify/require"
 )
 
@@ -183,4 +185,64 @@ func TestAvroParserReadRowTimestamp(t *testing.T) {
 	require.Equal(t, "2023-11-14 22:13:20.000000", row[0].GetMysqlTime().String())
 	require.True(t, row[1].IsNull())
 	require.Equal(t, "2023-11-14 22:13:20.000000", row[2].GetMysqlTime().String())
+}
+
+func TestAvroParserTransformerOverride(t *testing.T) {
+	dir := t.TempDir()
+	schema := `{
+		"type": "record",
+		"name": "R",
+		"fields": [
+			{"name":"raw_id","type":"bytes"},
+			{"name":"normal","type":"long"}
+		]
+	}`
+	records := []map[string]any{
+		{"raw_id": []byte{0x01, 0x02, 0x03, 0x04}, "normal": int64(99)},
+	}
+	path := writeAvroFixture(t, dir, "db.tbl.0001.avro", schema, records)
+
+	called := 0
+	opts := AvroParserOptions{
+		Transformers: map[string]ColumnTransformer{
+			"raw_id": func(value any) (types.Datum, error) {
+				called++
+				b, ok := value.([]byte)
+				require.True(t, ok)
+				var d types.Datum
+				d.SetString(fmt.Sprintf("0x%x", b), "utf8mb4_bin")
+				return d, nil
+			},
+		},
+	}
+
+	p, cleanup := openAvroParserForTest(t, dir, path, opts)
+	defer cleanup()
+	require.NoError(t, p.ReadRow())
+
+	require.Equal(t, 1, called)
+	row := p.LastRow().Row
+	require.Equal(t, "0x01020304", row[0].GetString())
+	require.Equal(t, int64(99), row[1].GetInt64())
+}
+
+func TestAvroParserTransformerError(t *testing.T) {
+	dir := t.TempDir()
+	schema := `{"type":"record","name":"R","fields":[{"name":"x","type":"long"}]}`
+	records := []map[string]any{{"x": int64(1)}}
+	path := writeAvroFixture(t, dir, "db.tbl.0001.avro", schema, records)
+
+	wantErr := fmt.Errorf("boom")
+	opts := AvroParserOptions{
+		Transformers: map[string]ColumnTransformer{
+			"x": func(value any) (types.Datum, error) { return types.Datum{}, wantErr },
+		},
+	}
+	p, cleanup := openAvroParserForTest(t, dir, path, opts)
+	defer cleanup()
+
+	err := p.ReadRow()
+	require.Error(t, err)
+	require.ErrorIs(t, err, wantErr)
+	require.Regexp(t, `field "x" transformer`, err.Error())
 }
