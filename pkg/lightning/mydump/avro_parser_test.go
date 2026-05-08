@@ -342,6 +342,33 @@ func TestMakeAvroFileRegion(t *testing.T) {
 	require.Equal(t, float64(fileSize), sizes[0])
 }
 
+func TestAvroParserScannedPosAccumulates(t *testing.T) {
+	dir := t.TempDir()
+	schema := `{"type":"record","name":"R","fields":[{"name":"x","type":"long"},{"name":"s","type":"string"}]}`
+	records := []map[string]any{
+		{"x": int64(1), "s": "alpha"},
+		{"x": int64(2), "s": "longer-string-content"},
+	}
+	path := writeAvroFixture(t, dir, "db.tbl.0001.avro", schema, records)
+
+	p, cleanup := openAvroParserForTest(t, dir, path, AvroParserOptions{})
+	defer cleanup()
+
+	pos0, err := p.ScannedPos()
+	require.NoError(t, err)
+	require.Equal(t, int64(0), pos0)
+
+	require.NoError(t, p.ReadRow())
+	pos1, err := p.ScannedPos()
+	require.NoError(t, err)
+	require.Greater(t, pos1, int64(0))
+
+	require.NoError(t, p.ReadRow())
+	pos2, err := p.ScannedPos()
+	require.NoError(t, err)
+	require.Greater(t, pos2, pos1)
+}
+
 func TestAvroParserEndToEndViaRouter(t *testing.T) {
 	dir := t.TempDir()
 	schema := `{"type":"record","name":"R","fields":[

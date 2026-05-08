@@ -49,9 +49,10 @@ type AvroParser struct {
 	columnNames []string
 	fields      []fieldDecoder
 
-	rowPool  *zeropool.Pool[[]types.Datum]
-	lastRow  Row
-	readRows int64
+	rowPool        *zeropool.Pool[[]types.Datum]
+	lastRow        Row
+	readRows       int64
+	totalReadBytes int64
 
 	logger log.Logger
 	path   string
@@ -140,8 +141,9 @@ func (p *AvroParser) SetPos(pos int64, rowID int64) error {
 	return nil
 }
 
-// ScannedPos returns the current file reader pointer location.
-func (p *AvroParser) ScannedPos() (int64, error) { return 0, nil }
+// ScannedPos returns the cumulative number of estimated bytes consumed by
+// rows read so far.  It is used by Lightning's progress-metrics accounting.
+func (p *AvroParser) ScannedPos() (int64, error) { return p.totalReadBytes, nil }
 
 // Close closes the underlying reader.
 func (p *AvroParser) Close() error {
@@ -211,9 +213,11 @@ func (p *AvroParser) ReadRow() error {
 		}
 	}
 
+	sz := estimateRowSize(row)
 	p.lastRow.RowID++
 	p.lastRow.Row = row
-	p.lastRow.Length = estimateRowSize(row)
+	p.lastRow.Length = sz
+	p.totalReadBytes += int64(sz)
 	p.readRows++
 	return nil
 }
