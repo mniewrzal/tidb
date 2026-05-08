@@ -60,12 +60,13 @@ func newChunkProcessor(
 	ctx context.Context,
 	index int,
 	cfg *config.Config,
+	dbName string,
 	chunk *checkpoints.ChunkCheckpoint,
 	ioWorkers *worker.Pool,
 	store storeapi.Storage,
 	tableInfo *model.TableInfo,
 ) (*chunkProcessor, error) {
-	parser, err := openParser(ctx, cfg, chunk, ioWorkers, store, tableInfo)
+	parser, err := openParser(ctx, cfg, dbName, chunk, ioWorkers, store, tableInfo)
 	if err != nil {
 		return nil, err
 	}
@@ -79,6 +80,7 @@ func newChunkProcessor(
 func openParser(
 	ctx context.Context,
 	cfg *config.Config,
+	dbName string,
 	chunk *checkpoints.ChunkCheckpoint,
 	ioWorkers *worker.Pool,
 	store storeapi.Storage,
@@ -109,6 +111,18 @@ func openParser(
 		parser = mydump.NewChunkParser(ctx, cfg.TiDB.SQLMode, reader, blockBufSize, ioWorkers)
 	case mydump.SourceTypeParquet:
 		parser, err = mydump.NewParquetParser(ctx, store, reader, chunk.FileMeta.Path, chunk.FileMeta.ParquetMeta)
+		if err != nil {
+			return nil, err
+		}
+	case mydump.SourceTypeAvro:
+		var tblName string
+		if tblInfo != nil {
+			tblName = tblInfo.Name.L
+		}
+		parser, err = mydump.NewAvroParser(
+			ctx, store, reader, chunk.FileMeta.Path,
+			mydump.LookupAvroOptions(dbName, tblName),
+		)
 		if err != nil {
 			return nil, err
 		}
@@ -349,7 +363,9 @@ func (cr *chunkProcessor) encodeLoop(
 			err = cr.parser.ReadRow()
 			columnNames := cr.parser.Columns()
 			newOffset, rowID = cr.parser.Pos()
-			if cr.chunk.FileMeta.Compression != mydump.CompressionNone || cr.chunk.FileMeta.Type == mydump.SourceTypeParquet {
+			if cr.chunk.FileMeta.Compression != mydump.CompressionNone ||
+				cr.chunk.FileMeta.Type == mydump.SourceTypeParquet ||
+				cr.chunk.FileMeta.Type == mydump.SourceTypeAvro {
 				newScannedOffset, scannedOffsetErr = cr.parser.ScannedPos()
 				if scannedOffsetErr != nil {
 					logger.Warn("fail to get data engine ScannedPos, progress may not be accurate",
@@ -499,7 +515,8 @@ func (cr *chunkProcessor) encodeLoop(
 		if m, ok := metric.FromContext(ctx); ok {
 			m.RowEncodeSecondsHistogram.Observe(encodeDur.Seconds())
 			m.RowReadSecondsHistogram.Observe(readDur.Seconds())
-			if cr.chunk.FileMeta.Type == mydump.SourceTypeParquet {
+			if cr.chunk.FileMeta.Type == mydump.SourceTypeParquet ||
+				cr.chunk.FileMeta.Type == mydump.SourceTypeAvro {
 				m.RowReadBytesHistogram.Observe(float64(newScannedOffset - scannedOffset))
 			} else {
 				m.RowReadBytesHistogram.Observe(float64(newOffset - offset))
@@ -716,7 +733,8 @@ func (cr *chunkProcessor) deliverLoop(
 			}
 			delta := highOffset - lowOffset
 			if delta >= 0 {
-				if cr.chunk.FileMeta.Type == mydump.SourceTypeParquet {
+				if cr.chunk.FileMeta.Type == mydump.SourceTypeParquet ||
+					cr.chunk.FileMeta.Type == mydump.SourceTypeAvro {
 					if currRealOffset > startRealOffset {
 						m.BytesCounter.WithLabelValues(metric.StateRestored).Add(float64(currRealOffset - startRealOffset))
 					}
