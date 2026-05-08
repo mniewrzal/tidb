@@ -263,3 +263,46 @@ func TestAvroParserRowErrorUnknownPhysical(t *testing.T) {
 	require.Error(t, err)
 	require.Regexp(t, `register a ColumnTransformer`, err.Error())
 }
+
+func TestAvroParserSetPosSkipsRows(t *testing.T) {
+	dir := t.TempDir()
+	schema := `{"type":"record","name":"R","fields":[{"name":"x","type":"long"}]}`
+	records := []map[string]any{
+		{"x": int64(10)}, {"x": int64(20)}, {"x": int64(30)},
+	}
+	path := writeAvroFixture(t, dir, "db.tbl.0001.avro", schema, records)
+
+	p, cleanup := openAvroParserForTest(t, dir, path, AvroParserOptions{})
+	defer cleanup()
+
+	// Skip the first 2 rows; rowID base = 5.
+	require.NoError(t, p.SetPos(2, 5))
+	require.NoError(t, p.ReadRow())
+
+	row := p.LastRow()
+	require.Equal(t, int64(30), row.Row[0].GetInt64())
+	require.Equal(t, int64(6), row.RowID)
+
+	pos, rowID := p.Pos()
+	require.Equal(t, int64(3), pos)
+	require.Equal(t, int64(6), rowID)
+}
+
+func TestAvroParserRecycleRow(t *testing.T) {
+	dir := t.TempDir()
+	schema := `{"type":"record","name":"R","fields":[{"name":"x","type":"long"}]}`
+	records := []map[string]any{{"x": int64(1)}, {"x": int64(2)}}
+	path := writeAvroFixture(t, dir, "db.tbl.0001.avro", schema, records)
+
+	p, cleanup := openAvroParserForTest(t, dir, path, AvroParserOptions{})
+	defer cleanup()
+
+	require.NoError(t, p.ReadRow())
+	first := p.LastRow()
+	p.RecycleRow(first)
+
+	require.NoError(t, p.ReadRow())
+	second := p.LastRow()
+	require.Len(t, second.Row, 1)
+	require.Equal(t, int64(2), second.Row[0].GetInt64())
+}

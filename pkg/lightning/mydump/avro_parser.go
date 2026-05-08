@@ -124,9 +124,20 @@ func NewAvroParser(
 // Pos returns the number of rows already handled and the current row ID.
 func (p *AvroParser) Pos() (pos int64, rowID int64) { return p.readRows, p.lastRow.RowID }
 
-// SetPos seeks to a position. Not yet implemented for Avro.
+// SetPos seeks to a position by reading and discarding rows until p.readRows
+// equals pos, then sets the base row ID. It cannot rewind. This matches the
+// "read and discard" contract used by other parser implementations (e.g. Parquet).
 func (p *AvroParser) SetPos(pos int64, rowID int64) error {
-	return errors.New("avro: SetPos not yet implemented")
+	if pos < p.readRows {
+		return errors.Errorf("avro: %s: cannot rewind from row %d to %d", p.path, p.readRows, pos)
+	}
+	for p.readRows < pos {
+		if err := p.ReadRow(); err != nil {
+			return errors.Annotatef(err, "avro: %s: SetPos skip", p.path)
+		}
+	}
+	p.lastRow.RowID = rowID
+	return nil
 }
 
 // ScannedPos returns the current file reader pointer location.
