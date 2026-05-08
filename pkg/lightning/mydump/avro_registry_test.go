@@ -21,6 +21,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// ResetAvroTransformersForTest clears the registry. Test-only helper.
+func ResetAvroTransformersForTest() {
+	avroTransformerMu.Lock()
+	defer avroTransformerMu.Unlock()
+	avroTransformers = map[avroTableKey]AvroParserOptions{}
+}
+
 func TestAvroRegistryRegisterAndLookup(t *testing.T) {
 	t.Cleanup(ResetAvroTransformersForTest)
 
