@@ -19,11 +19,13 @@ import (
 	"encoding/json"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/linkedin/goavro/v2"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/lightning/log"
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/zeropool"
 )
@@ -331,12 +333,18 @@ func decodeFieldType(fieldName string, raw json.RawMessage) (fieldDecoder, error
 		return fieldDecoder{}, errors.Annotate(err, "decode field type")
 	}
 	kind := classifyAvroPhysical(obj.Type)
+	// innerName is the key goavro uses when wrapping a nullable-union value as
+	// map[string]any{innerName: value}. For logical types goavro uses the
+	// compound "physical.logicalType" form (e.g. "long.timestamp-micros").
+	innerName := obj.Type
 	if obj.LogicalType != "" && obj.Type == "long" {
 		switch obj.LogicalType {
 		case "timestamp-micros":
 			kind = avroTypeTimestampMicros
+			innerName = "long.timestamp-micros"
 		case "timestamp-millis":
 			kind = avroTypeTimestampMillis
+			innerName = "long.timestamp-millis"
 		default:
 			return fieldDecoder{}, errors.Errorf("unsupported logical type %q on physical %q", obj.LogicalType, obj.Type)
 		}
@@ -345,7 +353,7 @@ func decodeFieldType(fieldName string, raw json.RawMessage) (fieldDecoder, error
 	}
 	return fieldDecoder{
 		name:      fieldName,
-		innerName: obj.Type,
+		innerName: innerName,
 		typeKind:  kind,
 		nullable:  false,
 	}, nil
@@ -428,9 +436,34 @@ func defaultDatumFromAvro(fd fieldDecoder, raw any, dst *types.Datum) error {
 			return errors.Errorf("expected []byte, got %T", raw)
 		}
 		dst.SetBytes(v)
-	case avroTypeTimestampMicros, avroTypeTimestampMillis:
-		// Implemented in Task 8.
-		return errors.Errorf("timestamp types not implemented yet")
+	case avroTypeTimestampMicros:
+		// goavro v2 decodes timestamp-micros as time.Time (UTC).
+		// Fall back to int64 for raw/undecorated values just in case.
+		var t time.Time
+		switch v := raw.(type) {
+		case time.Time:
+			t = v.UTC()
+		case int64:
+			t = time.UnixMicro(v).UTC()
+		default:
+			return errors.Errorf("expected time.Time or int64 for timestamp-micros, got %T", raw)
+		}
+		mt := types.NewTime(types.FromGoTime(t), mysql.TypeTimestamp, types.MaxFsp)
+		dst.SetMysqlTime(mt)
+	case avroTypeTimestampMillis:
+		// goavro v2 decodes timestamp-millis as time.Time (UTC).
+		// Fall back to int64 for raw/undecorated values just in case.
+		var t time.Time
+		switch v := raw.(type) {
+		case time.Time:
+			t = v.UTC()
+		case int64:
+			t = time.UnixMilli(v).UTC()
+		default:
+			return errors.Errorf("expected time.Time or int64 for timestamp-millis, got %T", raw)
+		}
+		mt := types.NewTime(types.FromGoTime(t), mysql.TypeTimestamp, types.MaxFsp)
+		dst.SetMysqlTime(mt)
 	default:
 		return errors.Errorf("no default converter for type %q (logical %v); register a ColumnTransformer", fd.innerName, fd.typeKind)
 	}
