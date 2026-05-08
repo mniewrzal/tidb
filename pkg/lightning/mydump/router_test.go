@@ -71,7 +71,6 @@ func TestDefaultRouter(t *testing.T) {
 		"my_schema.my_table.0001.sql.snappy":     {"my_schema", "my_table", "0001", "snappy", "sql"},
 		"my_schema.my_table.avro":               {"my_schema", "my_table", "", "", "avro"},
 		"my_dir/my_schema.my_table.0042.avro":   {"my_schema", "my_table", "0042", "", "avro"},
-		"my_schema.my_table.avro.gz":            {"my_schema", "my_table", "", "gz", "avro"},
 	}
 	for path, fields := range inputOutputMap {
 		res, err := r.Route(path)
@@ -334,4 +333,16 @@ func TestParseSourceTypeAvro(t *testing.T) {
 	require.Equal(t, SourceTypeAvro, ty)
 	require.Equal(t, TypeAvro, ty.String())
 	require.Equal(t, "avro", ty.String())
+}
+
+func TestRouteWithCompressedAvro(t *testing.T) {
+	rules := []*config.FileRouteRule{
+		{Pattern: `(?i)^(?:[^/]*/)*([^/.]+)\.(.*?)(?:\.([0-9]+))?\.avro(?:\.(\w+))?$`,
+			Schema: "$1", Table: "$2", Type: "avro", Key: "$3", Compression: "$4", Unescape: true},
+	}
+	r, err := NewFileRouter(rules, log.L())
+	require.NoError(t, err)
+	_, err = r.Route("db.tbl.avro.gz")
+	require.Error(t, err)
+	require.Regexp(t, "can't support whole compressed avro", err.Error())
 }
