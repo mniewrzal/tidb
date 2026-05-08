@@ -153,3 +153,34 @@ func TestAvroParserReadRowPrimitives(t *testing.T) {
 
 	require.ErrorIs(t, p.ReadRow(), io.EOF)
 }
+
+func TestAvroParserReadRowTimestamp(t *testing.T) {
+	dir := t.TempDir()
+	schema := `{
+		"type": "record",
+		"name": "R",
+		"fields": [
+			{"name":"created_at","type":{"type":"long","logicalType":"timestamp-micros"}},
+			{"name":"expires_at","type":["null",{"type":"long","logicalType":"timestamp-micros"}]},
+			{"name":"updated_at","type":{"type":"long","logicalType":"timestamp-millis"}}
+		]
+	}`
+	records := []map[string]any{
+		{
+			"created_at": int64(1_700_000_000_000_000), // 2023-11-14T22:13:20Z in micros
+			"expires_at": nil,
+			"updated_at": int64(1_700_000_000_000), // same instant in millis
+		},
+	}
+	path := writeAvroFixture(t, dir, "db.tbl.0001.avro", schema, records)
+
+	p, cleanup := openAvroParserForTest(t, dir, path, AvroParserOptions{})
+	defer cleanup()
+	require.NoError(t, p.ReadRow())
+
+	row := p.LastRow().Row
+	require.Len(t, row, 3)
+	require.Equal(t, "2023-11-14 22:13:20.000000", row[0].GetMysqlTime().String())
+	require.True(t, row[1].IsNull())
+	require.Equal(t, "2023-11-14 22:13:20.000000", row[2].GetMysqlTime().String())
+}
