@@ -69,6 +69,9 @@ func TestDefaultRouter(t *testing.T) {
 		"/test/123/my_schema.my_table.sql.gz":    {"my_schema", "my_table", "", "gz", "sql"},
 		"my_dir/my_schema.my_table.csv.lzo":      {"my_schema", "my_table", "", "lzo", "csv"},
 		"my_schema.my_table.0001.sql.snappy":     {"my_schema", "my_table", "0001", "snappy", "sql"},
+		"my_schema.my_table.avro":               {"my_schema", "my_table", "", "", "avro"},
+		"my_dir/my_schema.my_table.0042.avro":   {"my_schema", "my_table", "0042", "", "avro"},
+		"my_schema.my_table.avro.gz":            {"my_schema", "my_table", "", "gz", "avro"},
 	}
 	for path, fields := range inputOutputMap {
 		res, err := r.Route(path)
