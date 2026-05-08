@@ -24,6 +24,7 @@ import (
 	"testing"
 
 	"github.com/linkedin/goavro/v2"
+	"github.com/pingcap/tidb/pkg/lightning/log"
 	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/stretchr/testify/require"
@@ -339,4 +340,38 @@ func TestMakeAvroFileRegion(t *testing.T) {
 	// RowIDMax is fileSize / avroBytesPerRowEstimate; verify it is a reasonable upper bound.
 	require.LessOrEqual(t, r.Chunk.RowIDMax, fileSize)
 	require.Equal(t, float64(fileSize), sizes[0])
+}
+
+func TestAvroParserEndToEndViaRouter(t *testing.T) {
+	dir := t.TempDir()
+	schema := `{"type":"record","name":"R","fields":[
+		{"name":"id","type":"long"},
+		{"name":"name","type":"string"}
+	]}`
+	records := []map[string]any{
+		{"id": int64(1), "name": "alpha"},
+		{"id": int64(2), "name": "beta"},
+	}
+	path := writeAvroFixture(t, dir, "db.tbl.0001.avro", schema, records)
+
+	// Route the file via the default router.
+	r, err := NewDefaultFileRouter(log.L())
+	require.NoError(t, err)
+	res, err := r.Route(filepath.Base(path))
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.Equal(t, SourceTypeAvro, res.Type)
+	require.Equal(t, "db", res.Schema)
+	require.Equal(t, "tbl", res.Name)
+
+	// Open via the parser.
+	p, cleanup := openAvroParserForTest(t, dir, path, AvroParserOptions{})
+	defer cleanup()
+
+	for i, want := range []int64{1, 2} {
+		require.NoError(t, p.ReadRow())
+		row := p.LastRow()
+		require.Equal(t, want, row.Row[0].GetInt64(), "row %d", i)
+	}
+	require.ErrorIs(t, p.ReadRow(), io.EOF)
 }
