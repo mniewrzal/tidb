@@ -136,6 +136,7 @@ func (p *AvroParser) SetPos(pos int64, rowID int64) error {
 		if err := p.ReadRow(); err != nil {
 			return errors.Annotatef(err, "avro: %s: SetPos skip", p.path)
 		}
+		p.RecycleRow(p.lastRow)
 	}
 	p.lastRow.RowID = rowID
 	return nil
