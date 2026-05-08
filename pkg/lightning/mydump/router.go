@@ -46,6 +46,8 @@ const (
 	SourceTypeCSV
 	// SourceTypeParquet means this source file is a parquet data file.
 	SourceTypeParquet
+	// SourceTypeAvro means this source file is an Avro OCF data file.
+	SourceTypeAvro
 	// SourceTypeViewSchema means this source file is a schema file for the view.
 	SourceTypeViewSchema
 )
@@ -63,6 +65,8 @@ const (
 	TypeCSV = "csv"
 	// TypeParquet is the source type value for parquet data file.
 	TypeParquet = "parquet"
+	// TypeAvro is the source type value for Avro OCF data file.
+	TypeAvro = "avro"
 	// TypeIgnore is the source type value for a ignored data file.
 	TypeIgnore = "ignore"
 )
@@ -116,6 +120,8 @@ func parseSourceType(t string) (SourceType, error) {
 		return SourceTypeCSV, nil
 	case TypeParquet:
 		return SourceTypeParquet, nil
+	case TypeAvro:
+		return SourceTypeAvro, nil
 	case TypeIgnore:
 		return SourceTypeIgnore, nil
 	case ViewSchema:
@@ -137,6 +143,8 @@ func (s SourceType) String() string {
 		return TypeSQL
 	case SourceTypeParquet:
 		return TypeParquet
+	case SourceTypeAvro:
+		return TypeAvro
 	case SourceTypeViewSchema:
 		return ViewSchema
 	default:
