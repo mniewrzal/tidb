@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/linkedin/goavro/v2"
 	"github.com/pingcap/tidb/pkg/lightning/log"
@@ -340,6 +341,82 @@ func TestMakeAvroFileRegion(t *testing.T) {
 	// RowIDMax is fileSize / avroBytesPerRowEstimate; verify it is a reasonable upper bound.
 	require.LessOrEqual(t, r.Chunk.RowIDMax, fileSize)
 	require.Equal(t, float64(fileSize), sizes[0])
+}
+
+func TestAvroParserReadRowNullableTimestampValue(t *testing.T) {
+	dir := t.TempDir()
+	schema := `{
+		"type": "record",
+		"name": "R",
+		"fields": [
+			{"name":"expires_at","type":["null",{"type":"long","logicalType":"timestamp-micros"}]}
+		]
+	}`
+	// goavro v2 requires the wrapped map form for non-null union values on write.
+	records := []map[string]any{
+		{"expires_at": map[string]any{"long.timestamp-micros": time.UnixMicro(1_700_000_000_000_000).UTC()}},
+	}
+	path := writeAvroFixture(t, dir, "db.tbl.0001.avro", schema, records)
+
+	p, cleanup := openAvroParserForTest(t, dir, path, AvroParserOptions{})
+	defer cleanup()
+
+	require.NoError(t, p.ReadRow())
+	row := p.LastRow().Row
+	require.Len(t, row, 1)
+	require.False(t, row[0].IsNull())
+	require.Equal(t, "2023-11-14 22:13:20.000000", row[0].GetMysqlTime().String())
+}
+
+func TestAvroParserReadRowNullableBytesValue(t *testing.T) {
+	dir := t.TempDir()
+	schema := `{
+		"type": "record",
+		"name": "R",
+		"fields": [
+			{"name":"opt_y","type":["null","bytes"]}
+		]
+	}`
+	// goavro v2 requires the wrapped map form for non-null union values on write.
+	records := []map[string]any{
+		{"opt_y": map[string]any{"bytes": []byte{0xDE, 0xAD, 0xBE, 0xEF}}},
+		{"opt_y": nil},
+	}
+	path := writeAvroFixture(t, dir, "db.tbl.0001.avro", schema, records)
+
+	p, cleanup := openAvroParserForTest(t, dir, path, AvroParserOptions{})
+	defer cleanup()
+
+	require.NoError(t, p.ReadRow())
+	require.Equal(t, []byte{0xDE, 0xAD, 0xBE, 0xEF}, p.LastRow().Row[0].GetBytes())
+
+	require.NoError(t, p.ReadRow())
+	require.True(t, p.LastRow().Row[0].IsNull())
+}
+
+func TestAvroParserMixedCaseFieldRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	schema := `{
+		"type": "record",
+		"name": "R",
+		"fields": [
+			{"name":"UserID","type":"long"},
+			{"name":"DisplayName","type":"string"}
+		]
+	}`
+	records := []map[string]any{
+		{"UserID": int64(42), "DisplayName": "Alice"},
+	}
+	path := writeAvroFixture(t, dir, "db.tbl.0001.avro", schema, records)
+
+	p, cleanup := openAvroParserForTest(t, dir, path, AvroParserOptions{})
+	defer cleanup()
+
+	require.Equal(t, []string{"userid", "displayname"}, p.Columns())
+	require.NoError(t, p.ReadRow())
+	row := p.LastRow().Row
+	require.Equal(t, int64(42), row[0].GetInt64())
+	require.Equal(t, "Alice", row[1].GetString())
 }
 
 func TestAvroParserScannedPosAccumulates(t *testing.T) {
