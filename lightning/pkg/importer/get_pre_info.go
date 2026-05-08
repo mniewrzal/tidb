@@ -81,7 +81,7 @@ type PreImportInfoGetter interface {
 	// ReadFirstNRowsByTableName reads the first N rows of data of an importing source table.
 	ReadFirstNRowsByTableName(ctx context.Context, schemaName string, tableName string, n int) (cols []string, rows [][]types.Datum, err error)
 	// ReadFirstNRowsByFileMeta reads the first N rows of an data file.
-	ReadFirstNRowsByFileMeta(ctx context.Context, dataFileMeta mydump.SourceFileMeta, n int) (cols []string, rows [][]types.Datum, err error)
+	ReadFirstNRowsByFileMeta(ctx context.Context, schemaName, tableName string, dataFileMeta mydump.SourceFileMeta, n int) (cols []string, rows [][]types.Datum, err error)
 	// EstimateSourceDataSize estimates the datasize to generate during the import as well as some other sub-informaiton.
 	// It will return:
 	// * the estimated data size to generate during the import,
@@ -461,12 +461,12 @@ func (p *PreImportInfoGetterImpl) ReadFirstNRowsByTableName(ctx context.Context,
 	if len(mdTableMeta.DataFiles) <= 0 {
 		return nil, [][]types.Datum{}, nil
 	}
-	return p.ReadFirstNRowsByFileMeta(ctx, mdTableMeta.DataFiles[0].FileMeta, n)
+	return p.ReadFirstNRowsByFileMeta(ctx, schemaName, tableName, mdTableMeta.DataFiles[0].FileMeta, n)
 }
 
 // ReadFirstNRowsByFileMeta reads the first N rows of an data file.
 // It implements the PreImportInfoGetter interface.
-func (p *PreImportInfoGetterImpl) ReadFirstNRowsByFileMeta(ctx context.Context, dataFileMeta mydump.SourceFileMeta, n int) ([]string, [][]types.Datum, error) {
+func (p *PreImportInfoGetterImpl) ReadFirstNRowsByFileMeta(ctx context.Context, schemaName, tableName string, dataFileMeta mydump.SourceFileMeta, n int) ([]string, [][]types.Datum, error) {
 	reader, err := mydump.OpenReader(ctx, &dataFileMeta, p.srcStorage, compressedio.DecompressConfig{
 		ZStdDecodeConcurrency: 1,
 	})
@@ -499,12 +499,9 @@ func (p *PreImportInfoGetterImpl) ReadFirstNRowsByFileMeta(ctx context.Context, 
 			return nil, nil, errors.Trace(err)
 		}
 	case mydump.SourceTypeAvro:
-		// First-rows preview: pass empty (schema, table) to LookupAvroOptions so
-		// no transformers are applied. The preview uses the default Avro->Datum
-		// conversion only, which is sufficient for sampling.
 		parser, err = mydump.NewAvroParser(
 			ctx, p.srcStorage, reader,
-			dataFileMeta.Path, mydump.LookupAvroOptions("", ""),
+			dataFileMeta.Path, mydump.LookupAvroOptions(schemaName, tableName),
 		)
 		if err != nil {
 			return nil, nil, errors.Trace(err)

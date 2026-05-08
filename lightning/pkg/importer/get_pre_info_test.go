@@ -399,7 +399,7 @@ INSERT INTO db01.tbl01 (ival, sval) VALUES (444, 'ddd');`
 	tblMeta := mockSrc.GetDBMetaMap()["db01"].Tables[0]
 	for i, dataFile := range tblMeta.DataFiles {
 		theDataInfo := testDataInfos[i]
-		cols, rowDatums, err := ig.ReadFirstNRowsByFileMeta(ctx, dataFile.FileMeta, theDataInfo.FirstN)
+		cols, rowDatums, err := ig.ReadFirstNRowsByFileMeta(ctx, tblMeta.DB, tblMeta.Name, dataFile.FileMeta, theDataInfo.FirstN)
 		require.Nil(t, err)
 		require.Equal(t, theDataInfo.ExpectColumns, cols)
 		require.Equal(t, theDataInfo.ExpectFirstRowDatums, rowDatums)
@@ -510,7 +510,7 @@ INSERT INTO db01.tbl01 (ival, sval) VALUES (444, 'ddd');`)
 	for i, dataFile := range tblMeta.DataFiles {
 		theDataInfo := testDataInfos[i]
 		dataFile.FileMeta.Compression = mydump.CompressionGZ
-		cols, rowDatums, err := ig.ReadFirstNRowsByFileMeta(ctx, dataFile.FileMeta, theDataInfo.FirstN)
+		cols, rowDatums, err := ig.ReadFirstNRowsByFileMeta(ctx, tblMeta.DB, tblMeta.Name, dataFile.FileMeta, theDataInfo.FirstN)
 		require.Nil(t, err)
 		t.Logf("%v, %v", cols, rowDatums)
 		require.Equal(t, theDataInfo.ExpectColumns, cols)
