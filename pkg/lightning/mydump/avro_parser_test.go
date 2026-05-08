@@ -16,6 +16,7 @@ package mydump
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -103,4 +104,52 @@ func TestAvroParserRejectsNonNullUnion(t *testing.T) {
 	_, _, err := parseAvroRecordSchema(schema, nil)
 	require.Error(t, err)
 	require.Regexp(t, `non-null union`, err.Error())
+}
+
+func TestAvroParserReadRowPrimitives(t *testing.T) {
+	dir := t.TempDir()
+	schema := `{
+		"type": "record",
+		"name": "R",
+		"fields": [
+			{"name":"b","type":"boolean"},
+			{"name":"i","type":"int"},
+			{"name":"l","type":"long"},
+			{"name":"f","type":"float"},
+			{"name":"d","type":"double"},
+			{"name":"s","type":"string"},
+			{"name":"y","type":"bytes"},
+			{"name":"opt_l","type":["null","long"]},
+			{"name":"opt_s","type":["null","string"]}
+		]
+	}`
+	records := []map[string]any{
+		{
+			"b": true, "i": int32(7), "l": int64(42),
+			"f": float32(1.5), "d": float64(2.25),
+			"s": "hello", "y": []byte{0x01, 0x02},
+			"opt_l": map[string]any{"long": int64(100)},
+			"opt_s": nil,
+		},
+	}
+	path := writeAvroFixture(t, dir, "db.tbl.0001.avro", schema, records)
+
+	p, cleanup := openAvroParserForTest(t, dir, path, AvroParserOptions{})
+	defer cleanup()
+
+	require.NoError(t, p.ReadRow())
+	row := p.LastRow().Row
+	require.Len(t, row, 9)
+
+	require.Equal(t, int64(1), row[0].GetInt64())
+	require.Equal(t, int64(7), row[1].GetInt64())
+	require.Equal(t, int64(42), row[2].GetInt64())
+	require.InDelta(t, float32(1.5), row[3].GetFloat32(), 1e-6)
+	require.InDelta(t, float64(2.25), row[4].GetFloat64(), 1e-9)
+	require.Equal(t, "hello", row[5].GetString())
+	require.Equal(t, []byte{0x01, 0x02}, row[6].GetBytes())
+	require.Equal(t, int64(100), row[7].GetInt64())
+	require.True(t, row[8].IsNull())
+
+	require.ErrorIs(t, p.ReadRow(), io.EOF)
 }
