@@ -16,7 +16,9 @@ package mydump
 
 import (
 	"context"
+	"encoding/json"
 	"io"
+	"strings"
 
 	"github.com/linkedin/goavro/v2"
 	"github.com/pingcap/errors"
@@ -78,7 +80,6 @@ const (
 )
 
 // NewAvroParser opens an Avro OCF reader and builds the per-column decoders.
-// In this skeleton, schema introspection is a no-op; Task 6 fills it in.
 func NewAvroParser(
 	ctx context.Context,
 	store storeapi.Storage,
@@ -86,14 +87,33 @@ func NewAvroParser(
 	path string,
 	opts AvroParserOptions,
 ) (*AvroParser, error) {
+	ocfReader, err := goavro.NewOCFReader(reader)
+	if err != nil {
+		return nil, errors.Annotatef(err, "avro: %s: open OCF", path)
+	}
+
+	codec := ocfReader.Codec()
+	if codec == nil {
+		return nil, errors.Errorf("avro: %s: OCF has no codec", path)
+	}
+
+	fields, columns, err := parseAvroRecordSchema(codec.Schema(), opts.Transformers)
+	if err != nil {
+		return nil, errors.Annotatef(err, "avro: %s: parse schema", path)
+	}
+
 	pool := zeropool.New[[]types.Datum](func() []types.Datum {
-		return make([]types.Datum, 0, 16)
+		return make([]types.Datum, 0, len(fields))
 	})
+
 	return &AvroParser{
-		reader:  reader,
-		path:    path,
-		rowPool: &pool,
-		logger:  log.L(),
+		reader:      reader,
+		ocfReader:   ocfReader,
+		columnNames: columns,
+		fields:      fields,
+		rowPool:     &pool,
+		logger:      log.L(),
+		path:        path,
 	}, nil
 }
 
@@ -142,3 +162,135 @@ func (p *AvroParser) SetLogger(l log.Logger) { p.logger = l }
 
 // SetRowID sets the row ID for the next row to be produced.
 func (p *AvroParser) SetRowID(rowID int64) { p.lastRow.RowID = rowID }
+
+// --- Schema introspection helpers ---
+
+type avroSchemaJSON struct {
+	Type   string          `json:"type"`
+	Name   string          `json:"name"`
+	Fields []avroFieldJSON `json:"fields"`
+}
+
+type avroFieldJSON struct {
+	Name string          `json:"name"`
+	Type json.RawMessage `json:"type"`
+}
+
+func parseAvroRecordSchema(schemaJSON string, transformers map[string]ColumnTransformer) ([]fieldDecoder, []string, error) {
+	var schema avroSchemaJSON
+	if err := json.Unmarshal([]byte(schemaJSON), &schema); err != nil {
+		return nil, nil, errors.Annotate(err, "decode schema")
+	}
+	if schema.Type != "record" {
+		return nil, nil, errors.Errorf("expected root type=record, got %q", schema.Type)
+	}
+
+	fields := make([]fieldDecoder, 0, len(schema.Fields))
+	columns := make([]string, 0, len(schema.Fields))
+	for _, f := range schema.Fields {
+		name := strings.ToLower(f.Name)
+		fd, err := decodeFieldType(name, f.Type)
+		if err != nil {
+			return nil, nil, errors.Annotatef(err, "field %q", f.Name)
+		}
+		fd.transformer = transformers[name]
+		fields = append(fields, fd)
+		columns = append(columns, name)
+	}
+	return fields, columns, nil
+}
+
+// decodeFieldType inspects an Avro field's "type" JSON. Supported shapes:
+//   - string        e.g. "long"
+//   - object        e.g. {"type":"long","logicalType":"timestamp-micros"}
+//   - 2-elem array  e.g. ["null","long"] or ["long","null"]
+//
+// Multi-branch unions (3+ elements, or no "null") are rejected.
+func decodeFieldType(fieldName string, raw json.RawMessage) (fieldDecoder, error) {
+	// 2-elem nullable union?
+	var union []json.RawMessage
+	if err := json.Unmarshal(raw, &union); err == nil {
+		if len(union) != 2 {
+			return fieldDecoder{}, errors.Errorf("only [null, T] unions are supported, got %d branches", len(union))
+		}
+		var nullSeen bool
+		var inner json.RawMessage
+		for _, branch := range union {
+			var s string
+			if err := json.Unmarshal(branch, &s); err == nil && s == "null" {
+				nullSeen = true
+				continue
+			}
+			inner = branch
+		}
+		if !nullSeen {
+			return fieldDecoder{}, errors.Errorf("non-null union not supported: %s", string(raw))
+		}
+		fd, err := decodeFieldType(fieldName, inner)
+		if err != nil {
+			return fieldDecoder{}, err
+		}
+		fd.nullable = true
+		return fd, nil
+	}
+
+	// Bare type name?
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return fieldDecoder{
+			name:      fieldName,
+			innerName: s,
+			typeKind:  classifyAvroPhysical(s),
+			nullable:  false,
+		}, nil
+	}
+
+	// Object form
+	var obj struct {
+		Type        string `json:"type"`
+		LogicalType string `json:"logicalType"`
+	}
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return fieldDecoder{}, errors.Annotate(err, "decode field type")
+	}
+	kind := classifyAvroPhysical(obj.Type)
+	if obj.LogicalType != "" && obj.Type == "long" {
+		switch obj.LogicalType {
+		case "timestamp-micros":
+			kind = avroTypeTimestampMicros
+		case "timestamp-millis":
+			kind = avroTypeTimestampMillis
+		default:
+			return fieldDecoder{}, errors.Errorf("unsupported logical type %q on physical %q", obj.LogicalType, obj.Type)
+		}
+	} else if obj.LogicalType != "" {
+		return fieldDecoder{}, errors.Errorf("unsupported logical type %q on physical %q", obj.LogicalType, obj.Type)
+	}
+	return fieldDecoder{
+		name:      fieldName,
+		innerName: obj.Type,
+		typeKind:  kind,
+		nullable:  false,
+	}, nil
+}
+
+func classifyAvroPhysical(t string) avroType {
+	switch t {
+	case "boolean":
+		return avroTypeBoolean
+	case "int":
+		return avroTypeInt
+	case "long":
+		return avroTypeLong
+	case "float":
+		return avroTypeFloat
+	case "double":
+		return avroTypeDouble
+	case "string":
+		return avroTypeString
+	case "bytes", "fixed":
+		return avroTypeBytes
+	default:
+		return avroTypeUnknown
+	}
+}
