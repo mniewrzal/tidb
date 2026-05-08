@@ -138,8 +138,85 @@ func (p *AvroParser) Close() error {
 	return p.reader.Close()
 }
 
-// ReadRow reads the next record from the Avro file. Stub returns io.EOF.
-func (p *AvroParser) ReadRow() error { return io.EOF }
+// ReadRow reads the next record from the Avro file.
+func (p *AvroParser) ReadRow() error {
+	if !p.ocfReader.Scan() {
+		if err := p.ocfReader.Err(); err != nil {
+			return errors.Annotatef(err, "avro: %s: scan", p.path)
+		}
+		return io.EOF
+	}
+
+	rec, err := p.ocfReader.Read()
+	if err != nil {
+		return errors.Annotatef(err, "avro: %s: read row %d", p.path, p.readRows)
+	}
+	recMap, ok := rec.(map[string]any)
+	if !ok {
+		return errors.Errorf("avro: %s: row %d: expected map record, got %T", p.path, p.readRows, rec)
+	}
+
+	row := p.acquireRow()
+	for i, fd := range p.fields {
+		raw, present := recMap[fd.name]
+		// goavro preserves original casing; try case-insensitive match if not found.
+		if !present {
+			for k, v := range recMap {
+				if strings.EqualFold(k, fd.name) {
+					raw = v
+					present = true
+					break
+				}
+			}
+		}
+
+		if !present || raw == nil {
+			row[i].SetNull()
+			continue
+		}
+
+		// Unwrap [null, T] union: goavro returns map[string]any{innerName: v}.
+		if fd.nullable {
+			if m, ok := raw.(map[string]any); ok {
+				if inner, ok := m[fd.innerName]; ok {
+					raw = inner
+				}
+			}
+		}
+
+		if fd.transformer != nil {
+			d, err := fd.transformer(raw)
+			if err != nil {
+				return errors.Annotatef(err, "avro: %s: row %d: field %q transformer", p.path, p.readRows, fd.name)
+			}
+			row[i] = d
+			continue
+		}
+
+		if err := defaultDatumFromAvro(fd, raw, &row[i]); err != nil {
+			return errors.Annotatef(err, "avro: %s: row %d: field %q", p.path, p.readRows, fd.name)
+		}
+	}
+
+	p.lastRow.RowID++
+	p.lastRow.Row = row
+	p.lastRow.Length = estimateRowSize(row)
+	p.readRows++
+	return nil
+}
+
+func (p *AvroParser) acquireRow() []types.Datum {
+	row := p.rowPool.Get()
+	if cap(row) < len(p.fields) {
+		row = make([]types.Datum, len(p.fields))
+	} else {
+		row = row[:len(p.fields)]
+		for i := range row {
+			row[i] = types.Datum{}
+		}
+	}
+	return row
+}
 
 // LastRow returns the most recently read row.
 func (p *AvroParser) LastRow() Row { return p.lastRow }
@@ -293,4 +370,69 @@ func classifyAvroPhysical(t string) avroType {
 	default:
 		return avroTypeUnknown
 	}
+}
+
+// defaultDatumFromAvro converts a raw goavro value to a TiDB Datum using the
+// field's type metadata. It handles all primitive Avro physical types. Logical
+// timestamp types are handled by Task 8; unknown/complex types must use a
+// ColumnTransformer.
+func defaultDatumFromAvro(fd fieldDecoder, raw any, dst *types.Datum) error {
+	switch fd.typeKind {
+	case avroTypeBoolean:
+		b, ok := raw.(bool)
+		if !ok {
+			return errors.Errorf("expected bool, got %T", raw)
+		}
+		if b {
+			dst.SetInt64(1)
+		} else {
+			dst.SetInt64(0)
+		}
+	case avroTypeInt:
+		v, ok := raw.(int32)
+		if !ok {
+			return errors.Errorf("expected int32, got %T", raw)
+		}
+		dst.SetInt64(int64(v))
+	case avroTypeLong:
+		v, ok := raw.(int64)
+		if !ok {
+			return errors.Errorf("expected int64, got %T", raw)
+		}
+		dst.SetInt64(v)
+	case avroTypeFloat:
+		v, ok := raw.(float32)
+		if !ok {
+			return errors.Errorf("expected float32, got %T", raw)
+		}
+		dst.SetFloat32(v)
+	case avroTypeDouble:
+		v, ok := raw.(float64)
+		if !ok {
+			return errors.Errorf("expected float64, got %T", raw)
+		}
+		dst.SetFloat64(v)
+	case avroTypeString:
+		v, ok := raw.(string)
+		if !ok {
+			if b, ok2 := raw.([]byte); ok2 {
+				v = string(b)
+			} else {
+				return errors.Errorf("expected string, got %T", raw)
+			}
+		}
+		dst.SetString(v, "utf8mb4_bin")
+	case avroTypeBytes:
+		v, ok := raw.([]byte)
+		if !ok {
+			return errors.Errorf("expected []byte, got %T", raw)
+		}
+		dst.SetBytes(v)
+	case avroTypeTimestampMicros, avroTypeTimestampMillis:
+		// Implemented in Task 8.
+		return errors.Errorf("timestamp types not implemented yet")
+	default:
+		return errors.Errorf("no default converter for type %q (logical %v); register a ColumnTransformer", fd.innerName, fd.typeKind)
+	}
+	return nil
 }
