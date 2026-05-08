@@ -246,3 +246,20 @@ func TestAvroParserTransformerError(t *testing.T) {
 	require.ErrorIs(t, err, wantErr)
 	require.Regexp(t, `field "x" transformer`, err.Error())
 }
+
+func TestAvroParserSchemaErrorUnknownLogical(t *testing.T) {
+	schema := `{"type":"record","name":"R","fields":[
+		{"name":"d","type":{"type":"bytes","logicalType":"decimal","precision":9,"scale":2}}
+	]}`
+	_, _, err := parseAvroRecordSchema(schema, nil)
+	require.Error(t, err)
+	require.Regexp(t, `unsupported logical type "decimal"`, err.Error())
+}
+
+func TestAvroParserRowErrorUnknownPhysical(t *testing.T) {
+	fd := fieldDecoder{name: "x", innerName: "weird", typeKind: avroTypeUnknown}
+	var d types.Datum
+	err := defaultDatumFromAvro(fd, "anything", &d)
+	require.Error(t, err)
+	require.Regexp(t, `register a ColumnTransformer`, err.Error())
+}
