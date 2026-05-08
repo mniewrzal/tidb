@@ -249,6 +249,8 @@ func MakeTableRegions(
 			)
 			if info.FileMeta.Type == SourceTypeParquet {
 				regions, sizes, err = makeParquetFileRegion(egCtx, cfg, info)
+			} else if info.FileMeta.Type == SourceTypeAvro {
+				regions, sizes, err = makeAvroFileRegion(egCtx, cfg, info)
 			} else if info.FileMeta.Type == SourceTypeCSV && cfg.StrictFormat &&
 				info.FileMeta.Compression == CompressionNone &&
 				info.FileMeta.FileSize > cfg.MaxChunkSize+cfg.MaxChunkSize/largeCSVLowerThresholdRation {
@@ -434,6 +436,37 @@ func makeParquetFileRegion(
 			RealOffset:   0,
 			PrevRowIDMax: 0,
 			RowIDMax:     numberRows,
+		},
+	}
+	return []*TableRegion{region}, []float64{float64(dataFile.FileMeta.FileSize)}, nil
+}
+
+// makeAvroFileRegion returns one sentinel region per Avro file. Avro OCF does
+// not store row count in its header, so EndOffset is math.MaxInt64; the
+// chunk-process loop terminates on io.EOF from ReadRow. Row-id space is
+// pre-allocated from file size with a conservative bytes-per-row estimate;
+// Lightning rebases row-ids globally so this only needs to be a safe upper
+// bound.
+func makeAvroFileRegion(
+	_ context.Context,
+	cfg *DataDivideConfig,
+	dataFile FileInfo,
+) ([]*TableRegion, []float64, error) {
+	const avroBytesPerRowEstimate = 16
+	rows := dataFile.FileMeta.FileSize / avroBytesPerRowEstimate
+	if rows < 1 {
+		rows = 1
+	}
+	region := &TableRegion{
+		DB:       cfg.TableMeta.DB,
+		Table:    cfg.TableMeta.Name,
+		FileMeta: dataFile.FileMeta,
+		Chunk: Chunk{
+			Offset:       0,
+			EndOffset:    math.MaxInt64,
+			RealOffset:   0,
+			PrevRowIDMax: 0,
+			RowIDMax:     rows,
 		},
 	}
 	return []*TableRegion{region}, []float64{float64(dataFile.FileMeta.FileSize)}, nil

@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -305,4 +306,37 @@ func TestAvroParserRecycleRow(t *testing.T) {
 	second := p.LastRow()
 	require.Len(t, second.Row, 1)
 	require.Equal(t, int64(2), second.Row[0].GetInt64())
+}
+
+func TestMakeAvroFileRegion(t *testing.T) {
+	const fileSize = int64(4 * 1024 * 1024) // 4 MiB
+	meta := &MDTableMeta{
+		DB:   "db",
+		Name: "tbl",
+	}
+	info := FileInfo{FileMeta: SourceFileMeta{
+		Path:     "db.tbl.0001.avro",
+		Type:     SourceTypeAvro,
+		FileSize: fileSize,
+	}}
+	cfg := &DataDivideConfig{
+		TableMeta: meta,
+	}
+
+	ctx := context.Background()
+	regions, sizes, err := makeAvroFileRegion(ctx, cfg, info)
+	require.NoError(t, err)
+	require.Len(t, regions, 1)
+	require.Len(t, sizes, 1)
+
+	r := regions[0]
+	require.Equal(t, "db", r.DB)
+	require.Equal(t, "tbl", r.Table)
+	require.Equal(t, int64(0), r.Chunk.Offset)
+	require.Equal(t, int64(math.MaxInt64), r.Chunk.EndOffset)
+	require.Equal(t, int64(0), r.Chunk.PrevRowIDMax)
+	require.GreaterOrEqual(t, r.Chunk.RowIDMax, int64(1))
+	// RowIDMax is fileSize / avroBytesPerRowEstimate; verify it is a reasonable upper bound.
+	require.LessOrEqual(t, r.Chunk.RowIDMax, fileSize)
+	require.Equal(t, float64(fileSize), sizes[0])
 }
