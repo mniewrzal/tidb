@@ -324,3 +324,11 @@ func TestRouteWithCompressedParquet(t *testing.T) {
 	_, err = router.Route(fileName)
 	require.Error(t, err)
 }
+
+func TestParseSourceTypeAvro(t *testing.T) {
+	ty, err := parseSourceType("avro")
+	require.NoError(t, err)
+	require.Equal(t, SourceTypeAvro, ty)
+	require.Equal(t, TypeAvro, ty.String())
+	require.Equal(t, "avro", ty.String())
+}
