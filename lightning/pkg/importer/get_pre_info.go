@@ -498,6 +498,17 @@ func (p *PreImportInfoGetterImpl) ReadFirstNRowsByFileMeta(ctx context.Context, 
 		if err != nil {
 			return nil, nil, errors.Trace(err)
 		}
+	case mydump.SourceTypeAvro:
+		// First-rows preview: pass empty (schema, table) to LookupAvroOptions so
+		// no transformers are applied. The preview uses the default Avro->Datum
+		// conversion only, which is sufficient for sampling.
+		parser, err = mydump.NewAvroParser(
+			ctx, p.srcStorage, reader,
+			dataFileMeta.Path, mydump.LookupAvroOptions("", ""),
+		)
+		if err != nil {
+			return nil, nil, errors.Trace(err)
+		}
 	default:
 		panic(fmt.Sprintf("unknown file type '%s'", dataFileMeta.Type))
 	}
@@ -670,6 +681,14 @@ func (p *PreImportInfoGetterImpl) sampleDataFromTable(
 		parser, err = mydump.NewParquetParser(
 			ctx, p.srcStorage, reader,
 			sampleFile.Path, mydump.ParquetFileMeta{},
+		)
+		if err != nil {
+			return 0.0, false, errors.Trace(err)
+		}
+	case mydump.SourceTypeAvro:
+		parser, err = mydump.NewAvroParser(
+			ctx, p.srcStorage, reader,
+			sampleFile.Path, mydump.LookupAvroOptions(dbName, tableMeta.Name),
 		)
 		if err != nil {
 			return 0.0, false, errors.Trace(err)
