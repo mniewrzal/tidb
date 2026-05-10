@@ -515,7 +515,7 @@ func (s *mdLoaderSetup) setup(ctx context.Context) error {
 			s.tableSchemas = append(s.tableSchemas, *info)
 		case SourceTypeViewSchema:
 			s.viewSchemas = append(s.viewSchemas, *info)
-		case SourceTypeSQL, SourceTypeCSV, SourceTypeParquet:
+		case SourceTypeSQL, SourceTypeCSV, SourceTypeParquet, SourceTypeAvro:
 			s.tableDatas = append(s.tableDatas, *info)
 		}
 	}
