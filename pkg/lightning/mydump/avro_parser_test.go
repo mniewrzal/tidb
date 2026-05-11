@@ -21,9 +21,11 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/linkedin/goavro/v2"
 	"github.com/pingcap/tidb/br/pkg/storage"
+	"github.com/pingcap/tidb/pkg/lightning/log"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/stretchr/testify/require"
 )
@@ -305,4 +307,137 @@ func TestAvroParserRecycleRow(t *testing.T) {
 	second := p.LastRow()
 	require.Len(t, second.Row, 1)
 	require.Equal(t, int64(2), second.Row[0].GetInt64())
+}
+
+func TestAvroParserScannedPosAccumulates(t *testing.T) {
+	dir := t.TempDir()
+	schema := `{"type":"record","name":"R","fields":[{"name":"x","type":"long"},{"name":"s","type":"string"}]}`
+	records := []map[string]any{
+		{"x": int64(1), "s": "alpha"},
+		{"x": int64(2), "s": "longer-string-content"},
+	}
+	path := writeAvroFixture(t, dir, "db.tbl.0001.avro", schema, records)
+
+	p, cleanup := openAvroParserForTest(t, dir, path, AvroParserOptions{})
+	defer cleanup()
+
+	pos0, err := p.ScannedPos()
+	require.NoError(t, err)
+	require.Equal(t, int64(0), pos0)
+
+	require.NoError(t, p.ReadRow())
+	pos1, err := p.ScannedPos()
+	require.NoError(t, err)
+	require.Greater(t, pos1, int64(0))
+
+	require.NoError(t, p.ReadRow())
+	pos2, err := p.ScannedPos()
+	require.NoError(t, err)
+	require.Greater(t, pos2, pos1)
+}
+
+func TestAvroParserReadRowNullableTimestampValue(t *testing.T) {
+	dir := t.TempDir()
+	schema := `{
+		"type": "record",
+		"name": "R",
+		"fields": [
+			{"name":"expires_at","type":["null",{"type":"long","logicalType":"timestamp-micros"}]}
+		]
+	}`
+	records := []map[string]any{
+		{"expires_at": map[string]any{"long.timestamp-micros": time.UnixMicro(1_700_000_000_000_000).UTC()}},
+	}
+	path := writeAvroFixture(t, dir, "db.tbl.0001.avro", schema, records)
+
+	p, cleanup := openAvroParserForTest(t, dir, path, AvroParserOptions{})
+	defer cleanup()
+
+	require.NoError(t, p.ReadRow())
+	row := p.LastRow().Row
+	require.Len(t, row, 1)
+	require.False(t, row[0].IsNull())
+	require.Equal(t, "2023-11-14 22:13:20.000000", row[0].GetMysqlTime().String())
+}
+
+func TestAvroParserReadRowNullableBytesValue(t *testing.T) {
+	dir := t.TempDir()
+	schema := `{
+		"type": "record",
+		"name": "R",
+		"fields": [
+			{"name":"opt_y","type":["null","bytes"]}
+		]
+	}`
+	records := []map[string]any{
+		{"opt_y": map[string]any{"bytes": []byte{0xDE, 0xAD, 0xBE, 0xEF}}},
+		{"opt_y": nil},
+	}
+	path := writeAvroFixture(t, dir, "db.tbl.0001.avro", schema, records)
+
+	p, cleanup := openAvroParserForTest(t, dir, path, AvroParserOptions{})
+	defer cleanup()
+
+	require.NoError(t, p.ReadRow())
+	require.Equal(t, []byte{0xDE, 0xAD, 0xBE, 0xEF}, p.LastRow().Row[0].GetBytes())
+
+	require.NoError(t, p.ReadRow())
+	require.True(t, p.LastRow().Row[0].IsNull())
+}
+
+func TestAvroParserMixedCaseFieldRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	schema := `{
+		"type": "record",
+		"name": "R",
+		"fields": [
+			{"name":"UserID","type":"long"},
+			{"name":"DisplayName","type":"string"}
+		]
+	}`
+	records := []map[string]any{
+		{"UserID": int64(42), "DisplayName": "Alice"},
+	}
+	path := writeAvroFixture(t, dir, "db.tbl.0001.avro", schema, records)
+
+	p, cleanup := openAvroParserForTest(t, dir, path, AvroParserOptions{})
+	defer cleanup()
+
+	require.Equal(t, []string{"userid", "displayname"}, p.Columns())
+	require.NoError(t, p.ReadRow())
+	row := p.LastRow().Row
+	require.Equal(t, int64(42), row[0].GetInt64())
+	require.Equal(t, "Alice", row[1].GetString())
+}
+
+func TestAvroParserEndToEndViaRouter(t *testing.T) {
+	dir := t.TempDir()
+	schema := `{"type":"record","name":"R","fields":[
+		{"name":"id","type":"long"},
+		{"name":"name","type":"string"}
+	]}`
+	records := []map[string]any{
+		{"id": int64(1), "name": "alpha"},
+		{"id": int64(2), "name": "beta"},
+	}
+	path := writeAvroFixture(t, dir, "db.tbl.0001.avro", schema, records)
+
+	r, err := NewDefaultFileRouter(log.L())
+	require.NoError(t, err)
+	res, err := r.Route(filepath.Base(path))
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	require.Equal(t, SourceTypeAvro, res.Type)
+	require.Equal(t, "db", res.Schema)
+	require.Equal(t, "tbl", res.Name)
+
+	p, cleanup := openAvroParserForTest(t, dir, path, AvroParserOptions{})
+	defer cleanup()
+
+	for i, want := range []int64{1, 2} {
+		require.NoError(t, p.ReadRow())
+		row := p.LastRow()
+		require.Equal(t, want, row.Row[0].GetInt64(), "row %d", i)
+	}
+	require.ErrorIs(t, p.ReadRow(), io.EOF)
 }

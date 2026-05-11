@@ -48,10 +48,3 @@ func LookupAvroOptions(schema, table string) AvroParserOptions {
 	defer avroTransformerMu.RUnlock()
 	return avroTransformers[key]
 }
-
-// ResetAvroTransformersForTest clears the registry. Test-only.
-func ResetAvroTransformersForTest() {
-	avroTransformerMu.Lock()
-	defer avroTransformerMu.Unlock()
-	avroTransformers = map[avroTableKey]AvroParserOptions{}
-}

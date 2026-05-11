@@ -968,7 +968,7 @@ func (ci *schemaCheckItem) SchemaIsValid(ctx context.Context, tableInfo *mydump.
 			}
 		}
 		for _, f := range tableInfo.DataFiles {
-			cols, previewRows, err := ci.preInfoGetter.ReadFirstNRowsByFileMeta(ctx, f.FileMeta, 1)
+			cols, previewRows, err := ci.preInfoGetter.ReadFirstNRowsByFileMeta(ctx, tableInfo.DB, tableInfo.Name, f.FileMeta, 1)
 			if err != nil {
 				return nil, errors.Trace(err)
 			}
@@ -1026,7 +1026,7 @@ func (ci *schemaCheckItem) SchemaIsValid(ctx context.Context, tableInfo *mydump.
 		return msgs, nil
 	}
 	row := []types.Datum{}
-	colsFromDataFile, rows, err := ci.preInfoGetter.ReadFirstNRowsByFileMeta(ctx, dataFileMeta, 1)
+	colsFromDataFile, rows, err := ci.preInfoGetter.ReadFirstNRowsByFileMeta(ctx, tableInfo.DB, tableInfo.Name, dataFileMeta, 1)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -1201,7 +1201,7 @@ outer:
 		}
 
 		row := []types.Datum{}
-		_, previewRows, err := ci.preInfoGetter.ReadFirstNRowsByFileMeta(ctx, f.FileMeta, 1)
+		_, previewRows, err := ci.preInfoGetter.ReadFirstNRowsByFileMeta(ctx, tableMeta.DB, tableMeta.Name, f.FileMeta, 1)
 		if err != nil {
 			return nil, errors.Trace(err)
 		}

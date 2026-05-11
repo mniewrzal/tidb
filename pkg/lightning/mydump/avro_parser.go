@@ -49,9 +49,10 @@ type AvroParser struct {
 	columnNames []string
 	fields      []fieldDecoder
 
-	rowPool  *zeropool.Pool[[]types.Datum]
-	lastRow  Row
-	readRows int64
+	rowPool        *zeropool.Pool[[]types.Datum]
+	lastRow        Row
+	readRows       int64
+	totalReadBytes int64
 
 	logger log.Logger
 	path   string
@@ -135,13 +136,15 @@ func (p *AvroParser) SetPos(pos int64, rowID int64) error {
 		if err := p.ReadRow(); err != nil {
 			return errors.Annotatef(err, "avro: %s: SetPos skip", p.path)
 		}
+		p.RecycleRow(p.lastRow)
 	}
 	p.lastRow.RowID = rowID
 	return nil
 }
 
-// ScannedPos returns the current file reader pointer location.
-func (p *AvroParser) ScannedPos() (int64, error) { return 0, nil }
+// ScannedPos returns the total bytes consumed by ReadRow so far. This drives
+// progress metrics in chunk_process; Parquet does the same.
+func (p *AvroParser) ScannedPos() (int64, error) { return p.totalReadBytes, nil }
 
 // Close closes the underlying reader.
 func (p *AvroParser) Close() error {
@@ -211,9 +214,11 @@ func (p *AvroParser) ReadRow() error {
 		}
 	}
 
+	sz := estimateRowSize(row)
 	p.lastRow.RowID++
 	p.lastRow.Row = row
-	p.lastRow.Length = estimateRowSize(row)
+	p.lastRow.Length = sz
+	p.totalReadBytes += int64(sz)
 	p.readRows++
 	return nil
 }
