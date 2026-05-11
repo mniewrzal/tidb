@@ -23,7 +23,7 @@ import (
 	"testing"
 
 	"github.com/linkedin/goavro/v2"
-	"github.com/pingcap/tidb/pkg/objstore"
+	"github.com/pingcap/tidb/br/pkg/storage"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/stretchr/testify/require"
 )
@@ -52,11 +52,11 @@ func writeAvroFixture(t *testing.T, dir, name, schemaJSON string, records []map[
 }
 
 // openAvroParserForTest is a convenience wrapper around NewAvroParser using a
-// local storeapi.Storage rooted at dir.
+// local storage.ExternalStorage rooted at dir.
 func openAvroParserForTest(t *testing.T, dir, path string, opts AvroParserOptions) (*AvroParser, func()) {
 	t.Helper()
 	ctx := context.Background()
-	store, err := objstore.NewLocalStorage(dir)
+	store, err := storage.NewLocalStorage(dir)
 	require.NoError(t, err)
 	reader, err := store.Open(ctx, filepath.Base(path), nil)
 	require.NoError(t, err)

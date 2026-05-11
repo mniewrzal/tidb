@@ -24,7 +24,7 @@ import (
 	"github.com/linkedin/goavro/v2"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/lightning/log"
-	"github.com/pingcap/tidb/pkg/objstore/storeapi"
+	"github.com/pingcap/tidb/br/pkg/storage"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/zeropool"
@@ -84,8 +84,8 @@ const (
 // NewAvroParser opens an Avro OCF reader and builds the per-column decoders.
 func NewAvroParser(
 	ctx context.Context,
-	store storeapi.Storage,
-	reader storeapi.ReadSeekCloser,
+	store storage.ExternalStorage,
+	reader storage.ReadSeekCloser,
 	path string,
 	opts AvroParserOptions,
 ) (*AvroParser, error) {
