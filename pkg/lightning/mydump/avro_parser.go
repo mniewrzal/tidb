@@ -155,6 +155,10 @@ func (p *AvroParser) Close() error {
 }
 
 // ReadRow reads the next record from the Avro file.
+// The returned row (accessed via LastRow) shares its backing slice with the
+// parser's internal pool. After RecycleRow or the next ReadRow call, the
+// previously returned row is no longer valid — callers must not retain
+// references to it across ReadRow boundaries.
 func (p *AvroParser) ReadRow() error {
 	if !p.ocfReader.Scan() {
 		if err := p.ocfReader.Err(); err != nil {
@@ -191,11 +195,16 @@ func (p *AvroParser) ReadRow() error {
 			continue
 		}
 
-		// Unwrap [null, T] union: goavro returns map[string]any{innerName: v}.
+		// Unwrap [null, T] union: goavro returns map[string]any{<wrapKey>: v}
+		// where wrapKey is the inner type's name. For primitives that's the bare
+		// type ("long"), for logical types the compound form ("long.timestamp-micros"),
+		// and for named complex types (fixed/enum/record) the declared type name —
+		// which we don't always know. Since goavro always produces a single-entry
+		// wrapper map for unions, extract by cardinality rather than by key.
 		if fd.nullable {
-			if m, ok := raw.(map[string]any); ok {
-				if inner, ok := m[fd.innerName]; ok {
-					raw = inner
+			if m, ok := raw.(map[string]any); ok && len(m) == 1 {
+				for _, v := range m {
+					raw = v
 				}
 			}
 		}

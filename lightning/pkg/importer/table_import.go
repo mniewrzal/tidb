@@ -845,9 +845,13 @@ ChunkLoop:
 	logKeyName := "read(bytes)"
 	for _, chunk := range cp.Chunks {
 		totalKVSize += chunk.Checksum.SumSize()
-		totalSQLSize += chunk.UnfinishedSize()
-		if chunk.FileMeta.Type == mydump.SourceTypeParquet {
+		if chunk.FileMeta.Type == mydump.SourceTypeParquet || chunk.FileMeta.Type == mydump.SourceTypeAvro {
+			// Avro chunks have EndOffset=math.MaxInt64; UnfinishedSize() would overflow.
+			// For both formats Offset counts rows, not bytes, so report rows directly.
+			totalSQLSize += chunk.Chunk.EndOffset - chunk.Chunk.Offset
 			logKeyName = "read(rows)"
+		} else {
+			totalSQLSize += chunk.UnfinishedSize()
 		}
 	}
 

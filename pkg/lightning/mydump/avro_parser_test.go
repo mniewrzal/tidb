@@ -26,6 +26,7 @@ import (
 	"github.com/linkedin/goavro/v2"
 	"github.com/pingcap/tidb/br/pkg/storage"
 	"github.com/pingcap/tidb/pkg/lightning/log"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/stretchr/testify/require"
 )
@@ -184,9 +185,18 @@ func TestAvroParserReadRowTimestamp(t *testing.T) {
 
 	row := p.LastRow().Row
 	require.Len(t, row, 3)
-	require.Equal(t, "2023-11-14 22:13:20.000000", row[0].GetMysqlTime().String())
+
+	mt0 := row[0].GetMysqlTime()
+	require.Equal(t, "2023-11-14 22:13:20.000000", mt0.String())
+	require.Equal(t, mysql.TypeTimestamp, mt0.Type())
+	require.Equal(t, types.MaxFsp, mt0.Fsp())
+
 	require.True(t, row[1].IsNull())
-	require.Equal(t, "2023-11-14 22:13:20.000000", row[2].GetMysqlTime().String())
+
+	mt2 := row[2].GetMysqlTime()
+	require.Equal(t, "2023-11-14 22:13:20.000000", mt2.String())
+	require.Equal(t, mysql.TypeTimestamp, mt2.Type())
+	require.Equal(t, types.MaxFsp, mt2.Fsp())
 }
 
 func TestAvroParserTransformerOverride(t *testing.T) {
@@ -290,6 +300,68 @@ func TestAvroParserSetPosSkipsRows(t *testing.T) {
 	require.Equal(t, int64(6), rowID)
 }
 
+// TestAvroParserSetPosRoundTrip verifies that resuming via SetPos yields
+// identical rows to reading from the start. A SetPos off-by-one would pass
+// the simpler "skip 2 of 3" test but fail this row-by-row equivalence check.
+func TestAvroParserSetPosRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	schema := `{"type":"record","name":"R","fields":[
+		{"name":"x","type":"long"},
+		{"name":"s","type":"string"}
+	]}`
+	records := []map[string]any{
+		{"x": int64(10), "s": "alpha"},
+		{"x": int64(20), "s": "beta"},
+		{"x": int64(30), "s": "gamma"},
+		{"x": int64(40), "s": "delta"},
+		{"x": int64(50), "s": "epsilon"},
+	}
+	path := writeAvroFixture(t, dir, "db.tbl.0001.avro", schema, records)
+
+	// Read all rows from a baseline parser.
+	baseline, baselineCleanup := openAvroParserForTest(t, dir, path, AvroParserOptions{})
+	defer baselineCleanup()
+	var baselineRows []struct {
+		x int64
+		s string
+	}
+	for {
+		err := baseline.ReadRow()
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		r := baseline.LastRow().Row
+		baselineRows = append(baselineRows, struct {
+			x int64
+			s string
+		}{r[0].GetInt64(), r[1].GetString()})
+	}
+	require.Len(t, baselineRows, 5)
+
+	// For each possible resume point, open a fresh parser, SetPos to that
+	// point, and verify subsequent rows match baseline tail.
+	for skip := int64(0); skip <= 5; skip++ {
+		t.Run(fmt.Sprintf("skip_%d", skip), func(t *testing.T) {
+			p, cleanup := openAvroParserForTest(t, dir, path, AvroParserOptions{})
+			defer cleanup()
+
+			require.NoError(t, p.SetPos(skip, 100))
+			pos, rowID := p.Pos()
+			require.Equal(t, skip, pos)
+			require.Equal(t, int64(100), rowID)
+
+			for i := skip; i < int64(len(baselineRows)); i++ {
+				require.NoError(t, p.ReadRow())
+				r := p.LastRow().Row
+				require.Equal(t, baselineRows[i].x, r[0].GetInt64(), "row %d x", i)
+				require.Equal(t, baselineRows[i].s, r[1].GetString(), "row %d s", i)
+			}
+			require.ErrorIs(t, p.ReadRow(), io.EOF)
+		})
+	}
+}
+
 func TestAvroParserRecycleRow(t *testing.T) {
 	dir := t.TempDir()
 	schema := `{"type":"record","name":"R","fields":[{"name":"x","type":"long"}]}`
@@ -307,6 +379,53 @@ func TestAvroParserRecycleRow(t *testing.T) {
 	second := p.LastRow()
 	require.Len(t, second.Row, 1)
 	require.Equal(t, int64(2), second.Row[0].GetInt64())
+}
+
+// TestAvroParserRecycleRowReusesBuffer verifies that RecycleRow actually returns
+// the row's slice to the pool — a no-op RecycleRow would force fresh allocation
+// each ReadRow and fail the SameSlice assertion. Also verifies that values from
+// the prior row do not bleed through into the next row when string/bytes fields
+// take different shapes.
+func TestAvroParserRecycleRowReusesBuffer(t *testing.T) {
+	dir := t.TempDir()
+	schema := `{"type":"record","name":"R","fields":[
+		{"name":"x","type":"long"},
+		{"name":"s","type":"string"},
+		{"name":"y","type":"bytes"},
+		{"name":"opt","type":["null","long"]}
+	]}`
+	records := []map[string]any{
+		{"x": int64(1), "s": "first-row-string", "y": []byte{0xAA, 0xBB},
+			"opt": map[string]any{"long": int64(999)}},
+		{"x": int64(2), "s": "second", "y": []byte{0xCC},
+			"opt": nil},
+	}
+	path := writeAvroFixture(t, dir, "db.tbl.0001.avro", schema, records)
+
+	p, cleanup := openAvroParserForTest(t, dir, path, AvroParserOptions{})
+	defer cleanup()
+
+	require.NoError(t, p.ReadRow())
+	first := p.LastRow()
+	firstBacking := &first.Row[0]
+	require.Equal(t, int64(1), first.Row[0].GetInt64())
+	require.Equal(t, "first-row-string", first.Row[1].GetString())
+	require.Equal(t, []byte{0xAA, 0xBB}, first.Row[2].GetBytes())
+	require.Equal(t, int64(999), first.Row[3].GetInt64())
+
+	p.RecycleRow(first)
+
+	require.NoError(t, p.ReadRow())
+	second := p.LastRow()
+	require.Equal(t, int64(2), second.Row[0].GetInt64())
+	require.Equal(t, "second", second.Row[1].GetString())
+	require.Equal(t, []byte{0xCC}, second.Row[2].GetBytes())
+	require.True(t, second.Row[3].IsNull(), "previous row's opt=999 must not bleed through into the new null cell")
+
+	// The recycled slice should be reused: the second row's first datum lives
+	// at the same memory address as the first row's first datum. If
+	// RecycleRow were a no-op, the pool would allocate fresh on the next Get.
+	require.Same(t, firstBacking, &second.Row[0], "RecycleRow did not return the slice to the pool")
 }
 
 func TestAvroParserScannedPosAccumulates(t *testing.T) {
@@ -357,7 +476,10 @@ func TestAvroParserReadRowNullableTimestampValue(t *testing.T) {
 	row := p.LastRow().Row
 	require.Len(t, row, 1)
 	require.False(t, row[0].IsNull())
-	require.Equal(t, "2023-11-14 22:13:20.000000", row[0].GetMysqlTime().String())
+	mt := row[0].GetMysqlTime()
+	require.Equal(t, "2023-11-14 22:13:20.000000", mt.String())
+	require.Equal(t, mysql.TypeTimestamp, mt.Type())
+	require.Equal(t, types.MaxFsp, mt.Fsp())
 }
 
 func TestAvroParserReadRowNullableBytesValue(t *testing.T) {
