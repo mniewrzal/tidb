@@ -90,8 +90,7 @@ func TestAvroParserColumnsFlat(t *testing.T) {
 
 func TestAvroParserRejectsNonRecordRoot(t *testing.T) {
 	_, _, err := parseAvroRecordSchema(`{"type":"long"}`, nil)
-	require.Error(t, err)
-	require.Regexp(t, `root type=record`, err.Error())
+	require.ErrorIs(t, err, ErrNonRecordRoot)
 }
 
 func TestAvroParserRejectsMultiBranchUnion(t *testing.T) {
@@ -99,8 +98,7 @@ func TestAvroParserRejectsMultiBranchUnion(t *testing.T) {
 		{"name":"x","type":["null","long","string"]}
 	]}`
 	_, _, err := parseAvroRecordSchema(schema, nil)
-	require.Error(t, err)
-	require.Regexp(t, `\[null, T\] unions`, err.Error())
+	require.ErrorIs(t, err, ErrUnsupportedUnion)
 }
 
 func TestAvroParserRejectsNonNullUnion(t *testing.T) {
@@ -108,8 +106,7 @@ func TestAvroParserRejectsNonNullUnion(t *testing.T) {
 		{"name":"x","type":["long","string"]}
 	]}`
 	_, _, err := parseAvroRecordSchema(schema, nil)
-	require.Error(t, err)
-	require.Regexp(t, `non-null union`, err.Error())
+	require.ErrorIs(t, err, ErrUnsupportedUnion)
 }
 
 func TestAvroParserReadRowPrimitives(t *testing.T) {
@@ -265,8 +262,7 @@ func TestAvroParserSchemaErrorUnknownLogical(t *testing.T) {
 		{"name":"d","type":{"type":"bytes","logicalType":"decimal","precision":9,"scale":2}}
 	]}`
 	_, _, err := parseAvroRecordSchema(schema, nil)
-	require.Error(t, err)
-	require.Regexp(t, `unsupported logical type "decimal"`, err.Error())
+	require.ErrorIs(t, err, ErrUnsupportedLogicalType)
 }
 
 func TestAvroParserRowErrorUnknownPhysical(t *testing.T) {
@@ -734,8 +730,7 @@ func TestAvroParserSchemaErrorUnsupportedLogicalTypes(t *testing.T) {
 				{"name":"v","type":{"type":%q,"logicalType":%q}}
 			]}`, tc.physTyp, tc.logical)
 			_, _, err := parseAvroRecordSchema(schema, nil)
-			require.Error(t, err)
-			require.Regexp(t, `unsupported logical type`, err.Error())
+			require.ErrorIs(t, err, ErrUnsupportedLogicalType)
 		})
 	}
 }
@@ -758,8 +753,7 @@ func TestAvroParserSchemaErrorUnsupportedComplexTypes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			schema := fmt.Sprintf(`{"type":"record","name":"R","fields":[{"name":"v","type":%s}]}`, tc.typ)
 			_, _, err := parseAvroRecordSchema(schema, nil)
-			require.Error(t, err, "schema with unsupported %s must be rejected", tc.name)
-			require.Regexp(t, `unsupported Avro type`, err.Error())
+			require.ErrorIs(t, err, ErrUnsupportedAvroType, "schema with unsupported %s must be rejected", tc.name)
 		})
 	}
 }
@@ -779,4 +773,95 @@ func TestAvroParserComplexTypeWithTransformerAccepted(t *testing.T) {
 	_, cols, err := parseAvroRecordSchema(schema, map[string]ColumnTransformer{"v": tx})
 	require.NoError(t, err, "transformer-registered field must bypass schema rejection")
 	require.Equal(t, []string{"v"}, cols)
+}
+
+// TestAvroParserNullableBothBranches table-drives every nullable primitive
+// type through both branches of the [null, T] union: a present value and a
+// null. The earlier primitive tests only covered one branch per type, so a
+// bug in the null-branch path for (say) bool or float would have escaped.
+func TestAvroParserNullableBothBranches(t *testing.T) {
+	cases := []struct {
+		name      string
+		avroType  string
+		valuePair [2]any // [present, null]
+		wrapKey   string
+		check     func(t *testing.T, d types.Datum)
+	}{
+		{
+			name: "boolean", avroType: "boolean", wrapKey: "boolean",
+			valuePair: [2]any{true, nil},
+			check: func(t *testing.T, d types.Datum) {
+				require.Equal(t, int64(1), d.GetInt64())
+			},
+		},
+		{
+			name: "int", avroType: "int", wrapKey: "int",
+			valuePair: [2]any{int32(42), nil},
+			check: func(t *testing.T, d types.Datum) {
+				require.Equal(t, int64(42), d.GetInt64())
+			},
+		},
+		{
+			name: "long", avroType: "long", wrapKey: "long",
+			valuePair: [2]any{int64(123456789012), nil},
+			check: func(t *testing.T, d types.Datum) {
+				require.Equal(t, int64(123456789012), d.GetInt64())
+			},
+		},
+		{
+			name: "float", avroType: "float", wrapKey: "float",
+			valuePair: [2]any{float32(3.14), nil},
+			check: func(t *testing.T, d types.Datum) {
+				require.InDelta(t, float32(3.14), d.GetFloat32(), 1e-6)
+			},
+		},
+		{
+			name: "double", avroType: "double", wrapKey: "double",
+			valuePair: [2]any{float64(2.718281828), nil},
+			check: func(t *testing.T, d types.Datum) {
+				require.InDelta(t, float64(2.718281828), d.GetFloat64(), 1e-9)
+			},
+		},
+		{
+			name: "string", avroType: "string", wrapKey: "string",
+			valuePair: [2]any{"hello", nil},
+			check: func(t *testing.T, d types.Datum) {
+				require.Equal(t, "hello", d.GetString())
+			},
+		},
+		{
+			name: "bytes", avroType: "bytes", wrapKey: "bytes",
+			valuePair: [2]any{[]byte{0xCA, 0xFE}, nil},
+			check: func(t *testing.T, d types.Datum) {
+				require.Equal(t, []byte{0xCA, 0xFE}, d.GetBytes())
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			schema := fmt.Sprintf(`{"type":"record","name":"R","fields":[
+				{"name":"v","type":["null",%q]}
+			]}`, tc.avroType)
+
+			present := tc.valuePair[0]
+			records := []map[string]any{
+				{"v": map[string]any{tc.wrapKey: present}}, // non-null branch
+				{"v": nil}, // null branch
+			}
+			path := writeAvroFixture(t, dir, "nullable.avro", schema, records)
+
+			p, cleanup := openAvroParserForTest(t, dir, path, AvroParserOptions{})
+			defer cleanup()
+
+			require.NoError(t, p.ReadRow())
+			require.False(t, p.LastRow().Row[0].IsNull(), "non-null branch must materialize a value")
+			tc.check(t, p.LastRow().Row[0])
+
+			require.NoError(t, p.ReadRow())
+			require.True(t, p.LastRow().Row[0].IsNull(), "null branch must produce IsNull datum")
+
+			require.ErrorIs(t, p.ReadRow(), io.EOF)
+		})
+	}
 }

@@ -17,6 +17,8 @@ package mydump
 import (
 	"context"
 	"encoding/json"
+	stderrors "errors"
+	"fmt"
 	"io"
 	"strings"
 	"time"
@@ -28,6 +30,23 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/zeropool"
+)
+
+// Sentinel errors for schema rejections, suitable for errors.Is matching.
+// User-facing messages still include the offending field/type for actionable
+// diagnostics; the wrapped sentinel lets callers switch on category without
+// parsing prose.
+var (
+	// ErrNonRecordRoot is returned when the OCF schema root is not a record.
+	ErrNonRecordRoot = stderrors.New("avro: root schema is not a record")
+	// ErrUnsupportedUnion is returned for [T1, T2, T3] or [T1, T2] without null.
+	ErrUnsupportedUnion = stderrors.New("avro: only [null, T] unions are supported")
+	// ErrUnsupportedLogicalType is returned for logical types the parser does
+	// not yet handle (e.g. decimal, date, time-millis, time-micros, uuid).
+	ErrUnsupportedLogicalType = stderrors.New("avro: unsupported logical type")
+	// ErrUnsupportedAvroType is returned for complex types (record/array/map/enum)
+	// that have no default Datum conversion and no ColumnTransformer registered.
+	ErrUnsupportedAvroType = stderrors.New("avro: unsupported Avro type")
 )
 
 // ColumnTransformer converts a raw Avro value (already union-unwrapped to its
@@ -299,7 +318,7 @@ func parseAvroRecordSchema(schemaJSON string, transformers map[string]ColumnTran
 		return nil, nil, errors.Annotate(err, "decode schema")
 	}
 	if schema.Type != "record" {
-		return nil, nil, errors.Errorf("expected root type=record, got %q", schema.Type)
+		return nil, nil, fmt.Errorf("%w: got %q", ErrNonRecordRoot, schema.Type)
 	}
 
 	fields := make([]fieldDecoder, 0, len(schema.Fields))
@@ -317,7 +336,8 @@ func parseAvroRecordSchema(schemaJSON string, transformers map[string]ColumnTran
 		// import job errors before consuming any rows, rather than surprising
 		// the operator with a per-row error mid-stream.
 		if fd.typeKind == avroTypeUnknown && fd.transformer == nil {
-			return nil, nil, errors.Errorf("field %q: unsupported Avro type %q; register a ColumnTransformer to handle it", f.Name, fd.innerName)
+			return nil, nil, fmt.Errorf("%w: field %q has type %q; register a ColumnTransformer to handle it",
+				ErrUnsupportedAvroType, f.Name, fd.innerName)
 		}
 		fields = append(fields, fd)
 		columns = append(columns, name)
@@ -336,7 +356,7 @@ func decodeFieldType(fieldName string, raw json.RawMessage) (fieldDecoder, error
 	var union []json.RawMessage
 	if err := json.Unmarshal(raw, &union); err == nil {
 		if len(union) != 2 {
-			return fieldDecoder{}, errors.Errorf("only [null, T] unions are supported, got %d branches", len(union))
+			return fieldDecoder{}, fmt.Errorf("%w: got %d branches", ErrUnsupportedUnion, len(union))
 		}
 		var nullSeen bool
 		var inner json.RawMessage
@@ -349,7 +369,7 @@ func decodeFieldType(fieldName string, raw json.RawMessage) (fieldDecoder, error
 			inner = branch
 		}
 		if !nullSeen {
-			return fieldDecoder{}, errors.Errorf("non-null union not supported: %s", string(raw))
+			return fieldDecoder{}, fmt.Errorf("%w: non-null union %s", ErrUnsupportedUnion, string(raw))
 		}
 		fd, err := decodeFieldType(fieldName, inner)
 		if err != nil {
@@ -392,10 +412,10 @@ func decodeFieldType(fieldName string, raw json.RawMessage) (fieldDecoder, error
 			kind = avroTypeTimestampMillis
 			innerName = "long.timestamp-millis"
 		default:
-			return fieldDecoder{}, errors.Errorf("unsupported logical type %q on physical %q", obj.LogicalType, obj.Type)
+			return fieldDecoder{}, fmt.Errorf("%w: %q on physical %q", ErrUnsupportedLogicalType, obj.LogicalType, obj.Type)
 		}
 	} else if obj.LogicalType != "" {
-		return fieldDecoder{}, errors.Errorf("unsupported logical type %q on physical %q", obj.LogicalType, obj.Type)
+		return fieldDecoder{}, fmt.Errorf("%w: %q on physical %q", ErrUnsupportedLogicalType, obj.LogicalType, obj.Type)
 	}
 	return fieldDecoder{
 		name:      fieldName,

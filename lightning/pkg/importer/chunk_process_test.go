@@ -19,12 +19,14 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
 	"sync"
 	"testing"
 
+	"github.com/linkedin/goavro/v2"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/br/pkg/mock"
@@ -45,6 +47,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	pmodel "github.com/pingcap/tidb/pkg/parser/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
 	tmock "github.com/pingcap/tidb/pkg/util/mock"
@@ -816,6 +819,97 @@ func TestCompressChunkRestore(t *testing.T) {
 	require.Equal(t, int64(100), rowID)
 	err = cr.parser.ReadRow()
 	require.Equal(t, io.EOF, errors.Cause(err))
+}
+
+// TestAvroChunkProcessorDispatch verifies the openParser switch in
+// chunk_process.go actually wires SourceTypeAvro to *mydump.AvroParser, and
+// that a registered per-table ColumnTransformer is honored end-to-end.
+// Without this test, a future refactor that drops the `case SourceTypeAvro`
+// branch from openParser would silently fall through to the "unknown source
+// type" default and the regression would only surface in integration tests.
+func TestAvroChunkProcessorDispatch(t *testing.T) {
+	dir := t.TempDir()
+	schema := `{
+		"type": "record",
+		"name": "R",
+		"fields": [
+			{"name":"id","type":"long"},
+			{"name":"name","type":"string"}
+		]
+	}`
+	avroPath := filepath.Join(dir, "db.tbl.0001.avro")
+	f, err := os.Create(avroPath)
+	require.NoError(t, err)
+	w, err := goavro.NewOCFWriter(goavro.OCFConfig{W: f, Schema: schema})
+	require.NoError(t, err)
+	require.NoError(t, w.Append([]any{
+		map[string]any{"id": int64(7), "name": "alpha"},
+		map[string]any{"id": int64(8), "name": "beta"},
+	}))
+	require.NoError(t, f.Close())
+
+	fi, err := os.Stat(avroPath)
+	require.NoError(t, err)
+
+	store, err := storage.NewLocalStorage(dir)
+	require.NoError(t, err)
+
+	// Register a transformer for the "id" field; the chunk_process dispatch
+	// must look this up via the table registry and pass it to NewAvroParser.
+	// Registration is keyed on ("db","tbl") which no other test uses; we
+	// overwrite-clear in cleanup to avoid leaking state into peers.
+	t.Cleanup(func() {
+		mydump.RegisterAvroTransformers("db", "tbl", mydump.AvroParserOptions{})
+	})
+	mydump.RegisterAvroTransformers("db", "tbl", mydump.AvroParserOptions{
+		Transformers: map[string]mydump.ColumnTransformer{
+			"id": func(value any) (types.Datum, error) {
+				v, _ := value.(int64)
+				var d types.Datum
+				d.SetInt64(v * 10)
+				return d, nil
+			},
+		},
+	})
+
+	chunk := &checkpoints.ChunkCheckpoint{
+		Key: checkpoints.ChunkCheckpointKey{Path: "db.tbl.0001.avro", Offset: 0},
+		FileMeta: mydump.SourceFileMeta{
+			Path:     "db.tbl.0001.avro",
+			Type:     mydump.SourceTypeAvro,
+			FileSize: fi.Size(),
+		},
+		Chunk: mydump.Chunk{
+			Offset:       0,
+			EndOffset:    math.MaxInt64,
+			PrevRowIDMax: 0,
+			RowIDMax:     1000,
+		},
+	}
+
+	ctx := context.Background()
+	ioWorkers := worker.NewPool(ctx, 1, "io")
+	cfg := config.NewConfig()
+
+	tblInfo := &model.TableInfo{Name: pmodel.NewCIStr("tbl")}
+	cr, err := newChunkProcessor(ctx, 1, cfg, "db", chunk, ioWorkers, store, tblInfo)
+	require.NoError(t, err)
+	t.Cleanup(func() { cr.close() })
+
+	require.IsType(t, (*mydump.AvroParser)(nil), cr.parser, "openParser must wire SourceTypeAvro to AvroParser")
+	require.Equal(t, []string{"id", "name"}, cr.parser.Columns())
+
+	require.NoError(t, cr.parser.ReadRow())
+	row := cr.parser.LastRow().Row
+	require.Equal(t, int64(70), row[0].GetInt64(), "transformer must be invoked (7 * 10)")
+	require.Equal(t, "alpha", row[1].GetString())
+
+	require.NoError(t, cr.parser.ReadRow())
+	row = cr.parser.LastRow().Row
+	require.Equal(t, int64(80), row[0].GetInt64())
+	require.Equal(t, "beta", row[1].GetString())
+
+	require.ErrorIs(t, cr.parser.ReadRow(), io.EOF)
 }
 
 func TestGetColumnsNames(t *testing.T) {
