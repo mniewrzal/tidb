@@ -403,7 +403,14 @@ func makeAvroFileRegion(
 	cfg *DataDivideConfig,
 	dataFile FileInfo,
 ) ([]*TableRegion, []float64, error) {
-	const avroBytesPerRowEstimate = 16
+	// avroBytesPerRowEstimate is intentionally small (i.e. pessimistic on row
+	// count) because Avro OCF carries internal block compression: the on-disk
+	// byte size can be 5-10x smaller than the in-memory payload. Reserving
+	// FileSize/4 row-ids upper-bounds row count for typical schemas while
+	// staying within int64 range for multi-GB files. Future work: sample row
+	// counts per-table the way Parquet does (loader.go), then drop this
+	// constant.
+	const avroBytesPerRowEstimate = 4
 	rows := dataFile.FileMeta.FileSize / avroBytesPerRowEstimate
 	if rows < 1 {
 		rows = 1

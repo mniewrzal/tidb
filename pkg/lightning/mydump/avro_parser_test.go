@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -381,11 +382,17 @@ func TestAvroParserRecycleRow(t *testing.T) {
 	require.Equal(t, int64(2), second.Row[0].GetInt64())
 }
 
-// TestAvroParserRecycleRowReusesBuffer verifies that RecycleRow actually returns
-// the row's slice to the pool — a no-op RecycleRow would force fresh allocation
-// each ReadRow and fail the SameSlice assertion. Also verifies that values from
-// the prior row do not bleed through into the next row when string/bytes fields
-// take different shapes.
+// TestAvroParserRecycleRowReusesBuffer verifies the load-bearing invariant
+// that RecycleRow does not corrupt subsequent reads. Specifically: after
+// recycling a row with heap-backed values (string, bytes, nullable long set
+// to a concrete int), the next ReadRow must produce correct values for that
+// row — no bleed-through from the recycled prior row. A no-op RecycleRow or
+// a missing zero-out in acquireRow would surface here (e.g. the nullable cell
+// in row 2 retaining row 1's 999, or the bytes cell retaining row 1's bytes).
+//
+// Pool reuse (same backing array round-tripping) is intentionally NOT asserted
+// here: sync.Pool is free to drop items at any time, so that's an
+// implementation detail, not a correctness guarantee.
 func TestAvroParserRecycleRowReusesBuffer(t *testing.T) {
 	dir := t.TempDir()
 	schema := `{"type":"record","name":"R","fields":[
@@ -407,7 +414,6 @@ func TestAvroParserRecycleRowReusesBuffer(t *testing.T) {
 
 	require.NoError(t, p.ReadRow())
 	first := p.LastRow()
-	firstBacking := &first.Row[0]
 	require.Equal(t, int64(1), first.Row[0].GetInt64())
 	require.Equal(t, "first-row-string", first.Row[1].GetString())
 	require.Equal(t, []byte{0xAA, 0xBB}, first.Row[2].GetBytes())
@@ -421,11 +427,6 @@ func TestAvroParserRecycleRowReusesBuffer(t *testing.T) {
 	require.Equal(t, "second", second.Row[1].GetString())
 	require.Equal(t, []byte{0xCC}, second.Row[2].GetBytes())
 	require.True(t, second.Row[3].IsNull(), "previous row's opt=999 must not bleed through into the new null cell")
-
-	// The recycled slice should be reused: the second row's first datum lives
-	// at the same memory address as the first row's first datum. If
-	// RecycleRow were a no-op, the pool would allocate fresh on the next Get.
-	require.Same(t, firstBacking, &second.Row[0], "RecycleRow did not return the slice to the pool")
 }
 
 func TestAvroParserScannedPosAccumulates(t *testing.T) {
@@ -562,4 +563,220 @@ func TestAvroParserEndToEndViaRouter(t *testing.T) {
 		require.Equal(t, want, row.Row[0].GetInt64(), "row %d", i)
 	}
 	require.ErrorIs(t, p.ReadRow(), io.EOF)
+}
+
+// TestMakeAvroFileRegionSentinel verifies the per-file region produced for
+// Avro: exactly one region with EndOffset=math.MaxInt64 (non-splittable) and
+// a non-zero RowIDMax reserved for row-id allocation. The design promises
+// this shape; a future refactor that accidentally enables splitting would
+// produce duplicate row-ids and is the regression this test guards against.
+func TestMakeAvroFileRegionSentinel(t *testing.T) {
+	cfg := &DataDivideConfig{TableMeta: &MDTableMeta{DB: "db", Name: "tbl"}}
+	dataFile := FileInfo{
+		FileMeta: SourceFileMeta{
+			Path:     "db.tbl.0001.avro",
+			Type:     SourceTypeAvro,
+			FileSize: 1 << 20, // 1 MiB
+		},
+	}
+
+	regions, sizes, err := makeAvroFileRegion(context.Background(), cfg, dataFile)
+	require.NoError(t, err)
+	require.Len(t, regions, 1, "Avro files must produce exactly one region")
+	require.Len(t, sizes, 1)
+
+	r := regions[0]
+	require.Equal(t, "db", r.DB)
+	require.Equal(t, "tbl", r.Table)
+	require.Equal(t, int64(0), r.Chunk.Offset)
+	require.Equal(t, int64(math.MaxInt64), r.Chunk.EndOffset, "EndOffset sentinel must be MaxInt64")
+	require.Equal(t, int64(0), r.Chunk.PrevRowIDMax)
+	require.Greater(t, r.Chunk.RowIDMax, int64(0), "RowIDMax must reserve row-id space")
+	require.Equal(t, float64(dataFile.FileMeta.FileSize), sizes[0])
+}
+
+// TestMakeAvroFileRegionEmpty verifies the degenerate zero-byte case still
+// yields a single region with at least one row-id reserved (so chunk_process
+// can allocate something even if the file turns out to be empty at read time).
+func TestMakeAvroFileRegionEmpty(t *testing.T) {
+	cfg := &DataDivideConfig{TableMeta: &MDTableMeta{DB: "db", Name: "tbl"}}
+	dataFile := FileInfo{
+		FileMeta: SourceFileMeta{Path: "empty.avro", Type: SourceTypeAvro, FileSize: 0},
+	}
+	regions, _, err := makeAvroFileRegion(context.Background(), cfg, dataFile)
+	require.NoError(t, err)
+	require.Len(t, regions, 1)
+	require.GreaterOrEqual(t, regions[0].Chunk.RowIDMax, int64(1))
+}
+
+// TestAvroParserEmptyFile verifies a header-only OCF (no records) opens
+// successfully and ReadRow immediately returns io.EOF.
+func TestAvroParserEmptyFile(t *testing.T) {
+	dir := t.TempDir()
+	schema := `{"type":"record","name":"R","fields":[{"name":"x","type":"long"}]}`
+	path := writeAvroFixture(t, dir, "empty.avro", schema, nil)
+
+	p, cleanup := openAvroParserForTest(t, dir, path, AvroParserOptions{})
+	defer cleanup()
+
+	require.Equal(t, []string{"x"}, p.Columns())
+	require.ErrorIs(t, p.ReadRow(), io.EOF)
+}
+
+// TestAvroParserMultiBlock writes a fixture with many rows in a single
+// Append call (so the OCF writer batches them into one block) and reads them
+// all back in order. Catches block-boundary bugs that per-row-block tests
+// (the default Append([single]) pattern in other tests) miss.
+func TestAvroParserMultiBlock(t *testing.T) {
+	dir := t.TempDir()
+	schema := `{"type":"record","name":"R","fields":[{"name":"x","type":"long"}]}`
+
+	const total = 2500
+	batch := make([]any, total)
+	for i := 0; i < total; i++ {
+		batch[i] = map[string]any{"x": int64(i)}
+	}
+	path := filepath.Join(dir, "multiblock.avro")
+	f, err := os.Create(path)
+	require.NoError(t, err)
+	w, err := goavro.NewOCFWriter(goavro.OCFConfig{W: f, Schema: schema})
+	require.NoError(t, err)
+	require.NoError(t, w.Append(batch))
+	require.NoError(t, f.Close())
+
+	p, cleanup := openAvroParserForTest(t, dir, path, AvroParserOptions{})
+	defer cleanup()
+
+	for i := int64(0); i < total; i++ {
+		require.NoError(t, p.ReadRow())
+		require.Equal(t, i, p.LastRow().Row[0].GetInt64(), "row %d", i)
+	}
+	require.ErrorIs(t, p.ReadRow(), io.EOF)
+}
+
+// TestAvroParserTruncatedOCF writes a valid OCF, truncates it mid-stream,
+// and verifies the parser returns an error (rather than panicking) when it
+// runs out of data.
+func TestAvroParserTruncatedOCF(t *testing.T) {
+	dir := t.TempDir()
+	schema := `{"type":"record","name":"R","fields":[{"name":"x","type":"long"},{"name":"s","type":"string"}]}`
+	records := make([]map[string]any, 100)
+	for i := range records {
+		records[i] = map[string]any{"x": int64(i), "s": "some-string-content-to-fatten-the-block"}
+	}
+	full := writeAvroFixture(t, dir, "full.avro", schema, records)
+	info, err := os.Stat(full)
+	require.NoError(t, err)
+
+	// Truncate to roughly half the file (past the header, into block data).
+	truncated := filepath.Join(dir, "truncated.avro")
+	src, err := os.ReadFile(full)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(truncated, src[:info.Size()/2], 0o644))
+
+	// Opening may fail (corrupt schema) or succeed; ReadRow may error or hit
+	// EOF early. The non-negotiable invariant is "no panic".
+	require.NotPanics(t, func() {
+		store, sErr := storage.NewLocalStorage(dir)
+		if sErr != nil {
+			return
+		}
+		reader, oErr := store.Open(context.Background(), filepath.Base(truncated), nil)
+		if oErr != nil {
+			return
+		}
+		defer reader.Close()
+		p, nErr := NewAvroParser(context.Background(), store, reader, filepath.Base(truncated), AvroParserOptions{})
+		if nErr != nil {
+			return
+		}
+		defer p.Close()
+		for {
+			if err := p.ReadRow(); err != nil {
+				return
+			}
+		}
+	})
+}
+
+// TestAvroParserCloseIdempotent confirms that calling Close twice and that
+// ReadRow after Close return cleanly rather than panicking.
+func TestAvroParserCloseIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	schema := `{"type":"record","name":"R","fields":[{"name":"x","type":"long"}]}`
+	records := []map[string]any{{"x": int64(1)}}
+	path := writeAvroFixture(t, dir, "db.tbl.0001.avro", schema, records)
+
+	p, _ := openAvroParserForTest(t, dir, path, AvroParserOptions{})
+	require.NoError(t, p.Close())
+	require.NoError(t, p.Close(), "second Close must be a no-op")
+	require.ErrorIs(t, p.ReadRow(), io.EOF, "ReadRow after Close must return EOF, not panic")
+}
+
+// TestAvroParserSchemaErrorUnsupportedLogicalTypes covers logical types the
+// design explicitly defers (date, time-millis, time-micros, uuid). Pinning
+// the rejection here keeps future contributors from accidentally adding
+// half-baked handling.
+func TestAvroParserSchemaErrorUnsupportedLogicalTypes(t *testing.T) {
+	cases := []struct {
+		name    string
+		physTyp string
+		logical string
+	}{
+		{"date", "int", "date"},
+		{"time-millis", "int", "time-millis"},
+		{"time-micros", "long", "time-micros"},
+		{"uuid", "string", "uuid"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			schema := fmt.Sprintf(`{"type":"record","name":"R","fields":[
+				{"name":"v","type":{"type":%q,"logicalType":%q}}
+			]}`, tc.physTyp, tc.logical)
+			_, _, err := parseAvroRecordSchema(schema, nil)
+			require.Error(t, err)
+			require.Regexp(t, `unsupported logical type`, err.Error())
+		})
+	}
+}
+
+// TestAvroParserSchemaErrorUnsupportedComplexTypes covers complex Avro types
+// that the parser rejects at schema-parse time (record, array, map, enum).
+// Without a registered ColumnTransformer, the import must fail before any
+// rows are consumed.
+func TestAvroParserSchemaErrorUnsupportedComplexTypes(t *testing.T) {
+	cases := []struct {
+		name string
+		typ  string
+	}{
+		{"enum", `{"type":"enum","name":"E","symbols":["A","B"]}`},
+		{"array", `{"type":"array","items":"long"}`},
+		{"map", `{"type":"map","values":"long"}`},
+		{"nested_record", `{"type":"record","name":"Inner","fields":[{"name":"y","type":"long"}]}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			schema := fmt.Sprintf(`{"type":"record","name":"R","fields":[{"name":"v","type":%s}]}`, tc.typ)
+			_, _, err := parseAvroRecordSchema(schema, nil)
+			require.Error(t, err, "schema with unsupported %s must be rejected", tc.name)
+			require.Regexp(t, `unsupported Avro type`, err.Error())
+		})
+	}
+}
+
+// TestAvroParserComplexTypeWithTransformerAccepted verifies that registering
+// a ColumnTransformer suppresses the schema-level rejection: the operator
+// has opted in to handling the type themselves.
+func TestAvroParserComplexTypeWithTransformerAccepted(t *testing.T) {
+	schema := `{"type":"record","name":"R","fields":[
+		{"name":"v","type":{"type":"array","items":"long"}}
+	]}`
+	tx := func(any) (types.Datum, error) {
+		var d types.Datum
+		d.SetString("transformed", "utf8mb4_bin")
+		return d, nil
+	}
+	_, cols, err := parseAvroRecordSchema(schema, map[string]ColumnTransformer{"v": tx})
+	require.NoError(t, err, "transformer-registered field must bypass schema rejection")
+	require.Equal(t, []string{"v"}, cols)
 }

@@ -17,6 +17,9 @@ package mydump
 import (
 	"strings"
 	"sync"
+
+	"github.com/pingcap/tidb/pkg/lightning/log"
+	"go.uber.org/zap"
 )
 
 type avroTableKey struct {
@@ -32,11 +35,29 @@ var (
 // case-insensitively by (schema, table). External tooling calls this before
 // invoking Lightning so that the importer dispatch can look them up when
 // constructing AvroParsers.
+//
+// Re-registering the same (schema, table) overwrites the prior entry and
+// emits a warning; this is convenient for tests but indicates a bug in
+// production wiring. The Transformers map is shallow-copied at registration
+// time so callers can safely mutate or reuse the map they passed in.
 func RegisterAvroTransformers(schema, table string, opts AvroParserOptions) {
 	key := avroTableKey{Schema: strings.ToLower(schema), Table: strings.ToLower(table)}
+	stored := AvroParserOptions{}
+	if len(opts.Transformers) > 0 {
+		stored.Transformers = make(map[string]ColumnTransformer, len(opts.Transformers))
+		for k, v := range opts.Transformers {
+			stored.Transformers[k] = v
+		}
+	}
 	avroTransformerMu.Lock()
-	defer avroTransformerMu.Unlock()
-	avroTransformers[key] = opts
+	_, exists := avroTransformers[key]
+	avroTransformers[key] = stored
+	avroTransformerMu.Unlock()
+	if exists {
+		log.L().Warn("Avro transformer registration overwrites a prior entry",
+			zap.String("schema", key.Schema),
+			zap.String("table", key.Table))
+	}
 }
 
 // LookupAvroOptions returns the registered options for (schema, table), or

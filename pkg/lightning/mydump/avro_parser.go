@@ -128,6 +128,12 @@ func (p *AvroParser) Pos() (pos int64, rowID int64) { return p.readRows, p.lastR
 // SetPos seeks to a position by reading and discarding rows until p.readRows
 // equals pos, then sets the base row ID. It cannot rewind. This matches the
 // "read and discard" contract used by other parser implementations (e.g. Parquet).
+//
+// goavro v2 does not expose a block-level Skip API, so each discarded row runs
+// through the full decode + transformer pipeline. Production resume of a
+// partially-imported Avro chunk at row N pays O(N) work — acceptable today
+// because Lightning checkpoints reset chunk_process to the engine boundary on
+// restart, but worth revisiting if mid-chunk resume becomes common.
 func (p *AvroParser) SetPos(pos int64, rowID int64) error {
 	if pos < p.readRows {
 		return errors.Errorf("avro: %s: cannot rewind from row %d to %d", p.path, p.readRows, pos)
@@ -146,12 +152,16 @@ func (p *AvroParser) SetPos(pos int64, rowID int64) error {
 // progress metrics in chunk_process; Parquet does the same.
 func (p *AvroParser) ScannedPos() (int64, error) { return p.totalReadBytes, nil }
 
-// Close closes the underlying reader.
+// Close closes the underlying reader. Safe to call more than once;
+// subsequent ReadRow calls return io.EOF rather than panicking.
 func (p *AvroParser) Close() error {
 	if p.reader == nil {
 		return nil
 	}
-	return p.reader.Close()
+	err := p.reader.Close()
+	p.reader = nil
+	p.ocfReader = nil
+	return err
 }
 
 // ReadRow reads the next record from the Avro file.
@@ -160,6 +170,9 @@ func (p *AvroParser) Close() error {
 // previously returned row is no longer valid — callers must not retain
 // references to it across ReadRow boundaries.
 func (p *AvroParser) ReadRow() error {
+	if p.ocfReader == nil {
+		return io.EOF
+	}
 	if !p.ocfReader.Scan() {
 		if err := p.ocfReader.Err(); err != nil {
 			return errors.Annotatef(err, "avro: %s: scan", p.path)
@@ -298,6 +311,14 @@ func parseAvroRecordSchema(schemaJSON string, transformers map[string]ColumnTran
 			return nil, nil, errors.Annotatef(err, "field %q", f.Name)
 		}
 		fd.transformer = transformers[name]
+		// Reject unsupported complex/named types (record, array, map, enum) at
+		// schema-parse time unless the caller registered a ColumnTransformer
+		// for the field. This matches the design's fail-fast contract: the
+		// import job errors before consuming any rows, rather than surprising
+		// the operator with a per-row error mid-stream.
+		if fd.typeKind == avroTypeUnknown && fd.transformer == nil {
+			return nil, nil, errors.Errorf("field %q: unsupported Avro type %q; register a ColumnTransformer to handle it", f.Name, fd.innerName)
+		}
 		fields = append(fields, fd)
 		columns = append(columns, name)
 	}

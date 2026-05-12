@@ -290,8 +290,10 @@ func EstimateCompactionThreshold(files []mydump.FileInfo, cp *checkpoints.TableC
 			if !ok {
 				size = chunk.FileMeta.FileSize
 			}
-			if chunk.FileMeta.Type == mydump.SourceTypeParquet {
-				// parquet file is compressed, thus estimates with a factor of 2
+			if chunk.FileMeta.Type == mydump.SourceTypeParquet ||
+				chunk.FileMeta.Type == mydump.SourceTypeAvro {
+				// parquet/avro files carry internal block compression, thus
+				// estimate the raw payload with a factor of 2.
 				size *= 2
 			}
 			totalRawFileSize += size
