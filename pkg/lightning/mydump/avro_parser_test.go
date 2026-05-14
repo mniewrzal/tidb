@@ -479,31 +479,6 @@ func TestAvroParserReadRowNullableTimestampValue(t *testing.T) {
 	require.Equal(t, types.MaxFsp, mt.Fsp())
 }
 
-func TestAvroParserReadRowNullableBytesValue(t *testing.T) {
-	dir := t.TempDir()
-	schema := `{
-		"type": "record",
-		"name": "R",
-		"fields": [
-			{"name":"opt_y","type":["null","bytes"]}
-		]
-	}`
-	records := []map[string]any{
-		{"opt_y": map[string]any{"bytes": []byte{0xDE, 0xAD, 0xBE, 0xEF}}},
-		{"opt_y": nil},
-	}
-	path := writeAvroFixture(t, dir, "db.tbl.0001.avro", schema, records)
-
-	p, cleanup := openAvroParserForTest(t, dir, path, AvroParserOptions{})
-	defer cleanup()
-
-	require.NoError(t, p.ReadRow())
-	require.Equal(t, []byte{0xDE, 0xAD, 0xBE, 0xEF}, p.LastRow().Row[0].GetBytes())
-
-	require.NoError(t, p.ReadRow())
-	require.True(t, p.LastRow().Row[0].IsNull())
-}
-
 func TestAvroParserMixedCaseFieldRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	schema := `{

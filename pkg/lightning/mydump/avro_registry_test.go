@@ -22,15 +22,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// ResetAvroTransformersForTest clears the registry. Test-only helper.
-func ResetAvroTransformersForTest() {
+// resetAvroTransformersForTest clears the registry. Test-only helper.
+func resetAvroTransformersForTest() {
 	avroTransformerMu.Lock()
 	defer avroTransformerMu.Unlock()
 	avroTransformers = map[avroTableKey]AvroParserOptions{}
 }
 
 func TestAvroRegistryRegisterAndLookup(t *testing.T) {
-	t.Cleanup(ResetAvroTransformersForTest)
+	t.Cleanup(resetAvroTransformersForTest)
 
 	tx := func(any) (types.Datum, error) { return types.Datum{}, nil }
 	RegisterAvroTransformers("MyDB", "MyTable", AvroParserOptions{
@@ -46,7 +46,7 @@ func TestAvroRegistryRegisterAndLookup(t *testing.T) {
 }
 
 func TestAvroRegistryEmptyOnNoMatch(t *testing.T) {
-	t.Cleanup(ResetAvroTransformersForTest)
+	t.Cleanup(resetAvroTransformersForTest)
 	got := LookupAvroOptions("nope", "nada")
 	require.Equal(t, AvroParserOptions{}, got)
 }
@@ -56,7 +56,7 @@ func TestAvroRegistryEmptyOnNoMatch(t *testing.T) {
 // ever change to merge or error, this test fails and forces a deliberate
 // update.
 func TestAvroRegistryReregisterOverwrites(t *testing.T) {
-	t.Cleanup(ResetAvroTransformersForTest)
+	t.Cleanup(resetAvroTransformersForTest)
 
 	first := func(any) (types.Datum, error) {
 		var d types.Datum
@@ -88,7 +88,7 @@ func TestAvroRegistryReregisterOverwrites(t *testing.T) {
 // Without this guarantee, a caller reusing a builder map would silently
 // corrupt prior registrations.
 func TestAvroRegistryCopiesTransformerMap(t *testing.T) {
-	t.Cleanup(ResetAvroTransformersForTest)
+	t.Cleanup(resetAvroTransformersForTest)
 
 	m := map[string]ColumnTransformer{
 		"x": func(any) (types.Datum, error) {
@@ -111,7 +111,7 @@ func TestAvroRegistryCopiesTransformerMap(t *testing.T) {
 // TestAvroRegistryConcurrentRegisterLookup exercises the RWMutex under
 // contention. Race detector would catch any unprotected map access.
 func TestAvroRegistryConcurrentRegisterLookup(t *testing.T) {
-	t.Cleanup(ResetAvroTransformersForTest)
+	t.Cleanup(resetAvroTransformersForTest)
 
 	tx := func(any) (types.Datum, error) { return types.Datum{}, nil }
 
