@@ -25,10 +25,11 @@ import (
 
 	"github.com/linkedin/goavro/v2"
 	"github.com/pingcap/errors"
-	"github.com/pingcap/tidb/pkg/lightning/log"
 	"github.com/pingcap/tidb/br/pkg/storage"
+	"github.com/pingcap/tidb/pkg/lightning/log"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/timeutil"
 	"github.com/pingcap/tidb/pkg/util/zeropool"
 )
 
@@ -56,8 +57,17 @@ type ColumnTransformer func(value any) (types.Datum, error)
 // AvroParserOptions configures an AvroParser. Transformers map lower-cased
 // Avro field names to custom converters; fields not in the map use the
 // default Avro->Datum table.
+//
+// Loc is the session time.Location used to project Avro UTC-instant
+// timestamps (timestamp-{micros,millis}) into clock components for
+// mysql.TypeTimestamp Datums. The downstream TiDB row encoder re-interprets
+// those clock components in its session time_zone before storing UTC, so the
+// parser must produce them in that same location to round-trip the original
+// instant. When nil, defaults to timeutil.SystemLocation() — matching both
+// the parquet parser and the kv encoder's own default.
 type AvroParserOptions struct {
 	Transformers map[string]ColumnTransformer
+	Loc          *time.Location
 }
 
 // AvroParser parses Avro OCF files for import.
@@ -72,6 +82,8 @@ type AvroParser struct {
 	lastRow        Row
 	readRows       int64
 	totalReadBytes int64
+
+	loc *time.Location
 
 	logger log.Logger
 	path   string
@@ -129,12 +141,18 @@ func NewAvroParser(
 		return make([]types.Datum, 0, len(fields))
 	})
 
+	loc := opts.Loc
+	if loc == nil {
+		loc = timeutil.SystemLocation()
+	}
+
 	return &AvroParser{
 		reader:      reader,
 		ocfReader:   ocfReader,
 		columnNames: columns,
 		fields:      fields,
 		rowPool:     &pool,
+		loc:         loc,
 		logger:      log.L(),
 		path:        path,
 	}, nil
@@ -240,7 +258,7 @@ func (p *AvroParser) ReadRow() error {
 			continue
 		}
 
-		if err := defaultDatumFromAvro(fd, raw, &row[i]); err != nil {
+		if err := defaultDatumFromAvro(fd, raw, p.loc, &row[i]); err != nil {
 			return errors.Annotatef(err, "avro: %s: row %d: field %q", p.path, p.readRows, fd.name)
 		}
 	}
@@ -439,14 +457,18 @@ func classifyAvroPhysical(t string) avroType {
 }
 
 // avroLogicalTimestamp normalises a raw timestamp-{micros,millis} value into a
-// UTC time.Time. goavro v2 decodes these as time.Time; the int64 branch is a
+// time.Time projected onto loc. Avro timestamp-{micros,millis} are UTC
+// instants; we project them into the caller's session location so that when
+// FromGoTime extracts clock components for a mysql.TypeTimestamp Datum, the
+// downstream encoder's session-tz interpretation round-trips the original
+// instant. goavro v2 decodes these as time.Time; the int64 branch is a
 // fallback for raw/undecorated values surfacing from custom codecs.
-func avroLogicalTimestamp(raw any, fromInt func(int64) time.Time) (time.Time, error) {
+func avroLogicalTimestamp(raw any, fromInt func(int64) time.Time, loc *time.Location) (time.Time, error) {
 	switch v := raw.(type) {
 	case time.Time:
-		return v.UTC(), nil
+		return v.In(loc), nil
 	case int64:
-		return fromInt(v).UTC(), nil
+		return fromInt(v).In(loc), nil
 	default:
 		return time.Time{}, errors.Errorf("expected time.Time or int64 for timestamp, got %T", raw)
 	}
@@ -455,8 +477,9 @@ func avroLogicalTimestamp(raw any, fromInt func(int64) time.Time) (time.Time, er
 // defaultDatumFromAvro converts a raw goavro value to a TiDB Datum using the
 // field's type metadata. It handles all primitive Avro physical types and the
 // supported timestamp logical types; unknown/complex types must use a
-// ColumnTransformer.
-func defaultDatumFromAvro(fd fieldDecoder, raw any, dst *types.Datum) error {
+// ColumnTransformer. loc is used only for timestamp logical types — see
+// avroLogicalTimestamp for the rationale.
+func defaultDatumFromAvro(fd fieldDecoder, raw any, loc *time.Location, dst *types.Datum) error {
 	switch fd.typeKind {
 	case avroTypeBoolean:
 		b, ok := raw.(bool)
@@ -509,13 +532,13 @@ func defaultDatumFromAvro(fd fieldDecoder, raw any, dst *types.Datum) error {
 		}
 		dst.SetBytes(v)
 	case avroTypeTimestampMicros:
-		t, err := avroLogicalTimestamp(raw, time.UnixMicro)
+		t, err := avroLogicalTimestamp(raw, time.UnixMicro, loc)
 		if err != nil {
 			return err
 		}
 		dst.SetMysqlTime(types.NewTime(types.FromGoTime(t), mysql.TypeTimestamp, types.MaxFsp))
 	case avroTypeTimestampMillis:
-		t, err := avroLogicalTimestamp(raw, time.UnixMilli)
+		t, err := avroLogicalTimestamp(raw, time.UnixMilli, loc)
 		if err != nil {
 			return err
 		}

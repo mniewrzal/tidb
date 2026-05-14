@@ -177,7 +177,11 @@ func TestAvroParserReadRowTimestamp(t *testing.T) {
 	}
 	path := writeAvroFixture(t, dir, "db.tbl.0001.avro", schema, records)
 
-	p, cleanup := openAvroParserForTest(t, dir, path, AvroParserOptions{})
+	// Pin Loc to UTC so the asserted clock components are not machine-dependent.
+	// Avro timestamps are UTC instants; when the parser defaults Loc to
+	// timeutil.SystemLocation(), the projected clock components shift with the
+	// test runner's timezone (see TestAvroParserReadRowTimestampNonUTCLoc).
+	p, cleanup := openAvroParserForTest(t, dir, path, AvroParserOptions{Loc: time.UTC})
 	defer cleanup()
 	require.NoError(t, p.ReadRow())
 
@@ -195,6 +199,48 @@ func TestAvroParserReadRowTimestamp(t *testing.T) {
 	require.Equal(t, "2023-11-14 22:13:20.000000", mt2.String())
 	require.Equal(t, mysql.TypeTimestamp, mt2.Type())
 	require.Equal(t, types.MaxFsp, mt2.Fsp())
+}
+
+// TestAvroParserReadRowTimestampNonUTCLoc asserts that an explicit non-UTC
+// Loc shifts the Datum's clock components into that location. This is the
+// round-trip the TiDB row encoder relies on: encoder later re-interprets
+// those clock components in its session time_zone, recovering the original
+// UTC instant for storage. Regression test for an issue where Avro timestamps
+// landed in TIMESTAMP columns offset by the session's UTC delta.
+func TestAvroParserReadRowTimestampNonUTCLoc(t *testing.T) {
+	dir := t.TempDir()
+	schema := `{
+		"type": "record",
+		"name": "R",
+		"fields": [
+			{"name":"micros","type":{"type":"long","logicalType":"timestamp-micros"}},
+			{"name":"millis","type":{"type":"long","logicalType":"timestamp-millis"}}
+		]
+	}`
+	// 2023-11-14T22:13:20Z; in UTC+02:00 the clock reads 00:13:20 next day.
+	records := []map[string]any{
+		{
+			"micros": int64(1_700_000_000_000_000),
+			"millis": int64(1_700_000_000_000),
+		},
+	}
+	path := writeAvroFixture(t, dir, "db.tbl.0001.avro", schema, records)
+
+	loc := time.FixedZone("test+02", 2*3600)
+	p, cleanup := openAvroParserForTest(t, dir, path, AvroParserOptions{Loc: loc})
+	defer cleanup()
+	require.NoError(t, p.ReadRow())
+
+	row := p.LastRow().Row
+	require.Len(t, row, 2)
+
+	mt0 := row[0].GetMysqlTime()
+	require.Equal(t, "2023-11-15 00:13:20.000000", mt0.String())
+	require.Equal(t, mysql.TypeTimestamp, mt0.Type())
+
+	mt1 := row[1].GetMysqlTime()
+	require.Equal(t, "2023-11-15 00:13:20.000000", mt1.String())
+	require.Equal(t, mysql.TypeTimestamp, mt1.Type())
 }
 
 func TestAvroParserTransformerOverride(t *testing.T) {
@@ -268,7 +314,7 @@ func TestAvroParserSchemaErrorUnknownLogical(t *testing.T) {
 func TestAvroParserRowErrorUnknownPhysical(t *testing.T) {
 	fd := fieldDecoder{name: "x", innerName: "weird", typeKind: avroTypeUnknown}
 	var d types.Datum
-	err := defaultDatumFromAvro(fd, "anything", &d)
+	err := defaultDatumFromAvro(fd, "anything", time.UTC, &d)
 	require.Error(t, err)
 	require.Regexp(t, `register a ColumnTransformer`, err.Error())
 }
@@ -466,7 +512,7 @@ func TestAvroParserReadRowNullableTimestampValue(t *testing.T) {
 	}
 	path := writeAvroFixture(t, dir, "db.tbl.0001.avro", schema, records)
 
-	p, cleanup := openAvroParserForTest(t, dir, path, AvroParserOptions{})
+	p, cleanup := openAvroParserForTest(t, dir, path, AvroParserOptions{Loc: time.UTC})
 	defer cleanup()
 
 	require.NoError(t, p.ReadRow())
